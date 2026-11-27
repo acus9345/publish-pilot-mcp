@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Guardrails for the public steps, ported from [shipkit](https://github.com/acus9345/shipkit).
+
+### Added
+
+- `create_github_repo`, `tag_and_release` and `publish_package` are gated. Without `confirm: true` they do nothing and return the plan: the exact commands, the repo and visibility, the tag and commit, or the package and version. With `confirm: true` they run. `publish_package` with `dryRun: true` still runs without `confirm`.
+- Before a gated step runs (and before it shows a plan), it refuses uncommitted changes unless `allowDirty: true`, and refuses when the secret scan finds anything. `publish_package` runs the registry's dry run (`npm publish --dry-run`, `twine check`, `cargo publish --dry-run`) before the real publish.
+- A local action log: one JSON line per gated action that ran (tool, arguments with secrets redacted, ok, exit code) in `%LOCALAPPDATA%\publish-pilot\actions.log` on Windows or `$XDG_STATE_HOME/publish-pilot/actions.log` (default `~/.local/state`) elsewhere. `PUBLISH_PILOT_LOG` sets another path.
+
+### Changed
+
+- Errors are compact JSON with a stable code, `{"error":{"code":"E_DIRTY_TREE","message":"…"}}`, instead of `Error: <text>`. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_PRECONDITION`, `E_TOOL_MISSING`, `E_DIRTY_TREE`, `E_SECRETS_FOUND`, `E_CHECK_FAILED`, `E_COOLDOWN`, `E_INTERNAL`.
+- The 24-hour wait after an E429 is now an `E_COOLDOWN` error (with `lastRateLimit` and `retryAfter` in `details`) instead of a `skipped` result.
+- The `publish_project` prompt runs each gated step without `confirm` first, shows the plan, waits for the user's yes, then calls it with `confirm: true`.
+
 ## [0.4.0] - 2026-10-25
 
 Fewer tokens per tool call, and faster checks.

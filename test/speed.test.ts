@@ -123,7 +123,7 @@ describe("tagAndRelease", () => {
     git(dir, "add", "-A");
     git(dir, "commit", "-m", "init");
     git(dir, "remote", "add", "origin", remote);
-    const result = await tagAndRelease(dir, { createRelease: false });
+    const result = await tagAndRelease(dir, { createRelease: false, confirm: true });
     expect(result).toMatchObject({ ok: true, tag: "v1.2.3" });
     expect(git(remote, "rev-parse", "main")).toBe(git(dir, "rev-parse", "HEAD"));
     expect(git(remote, "rev-parse", "v1.2.3^{commit}")).toBe(git(dir, "rev-parse", "HEAD"));

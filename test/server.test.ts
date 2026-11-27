@@ -57,12 +57,15 @@ describe("MCP server", () => {
     expect(body).toContain("Publish to: both");
     expect(body).toContain("Package name and short description: ASK");
     expect(body).toContain("Never delete, force-push or unpublish");
+    expect(body).toMatch(/without confirm.*plan[\s\S]*Wait for it[\s\S]*confirm: true/);
   });
 
   it("refuses destructive commands with a helpful message", async () => {
     const result = await client.callTool({ name: "run_command", arguments: { command: "git push --force" } });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/^Error: Refused.*new version/);
+    const { error } = JSON.parse(text(result)) as { error: { code: string; message: string } };
+    expect(error.code).toBe("E_INPUT");
+    expect(error.message).toMatch(/^Refused.*new version/);
   });
 
   it("keeps the tool list small", async () => {
@@ -86,7 +89,7 @@ describe("MCP server", () => {
   it("gives a friendly error for a folder without a manifest", async () => {
     const result = await client.callTool({ name: "run_checks", arguments: { dir: await tempDir() } });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/No package.json.*scaffold_project/);
+    expect(JSON.parse(text(result))).toMatchObject({ error: { code: "E_NOT_FOUND", message: expect.stringMatching(/No package.json.*scaffold_project/) } });
   });
 
   it("validates arguments", async () => {

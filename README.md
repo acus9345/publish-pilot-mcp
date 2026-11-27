@@ -121,10 +121,10 @@ After that, every release is a pushed `v*` tag. GitHub Actions publishes with OI
 | `run_checks` | Secret scan, then install, lint, typecheck, build and test (npm scripts, a Python `.venv` with pytest, or cargo). Skips the install when `node_modules` is up to date, runs lint and typecheck at the same time, and doesn't build twice when the test script builds. |
 | `inspect_package` | Runs the publish dry run and lists the files that would ship, flagging junk and secrets. |
 | `git_commit` | Runs `git init -b main` if needed and commits. Refuses if secrets would be committed. |
-| `create_github_repo` | Runs `gh repo create <name> --public/--private --source . --push`, and warns when a private repo's CI would run on paid Windows/macOS minutes. |
-| `publish_package` | Runs `npm publish` (in a terminal window, for npm's 2FA approval), `twine upload` or `cargo publish`. Skips versions that already exist, and waits 24 hours after a rate-limit error. |
+| `create_github_repo` | Gated. Runs `gh repo create <name> --public/--private --source . --push`, and warns when a private repo's CI would run on paid Windows/macOS minutes. |
+| `publish_package` | Gated. Runs the registry's dry run, then `npm publish` (in a terminal window, for npm's 2FA approval), `twine upload` or `cargo publish`. Skips versions that already exist, and waits 24 hours after a rate-limit error (`E_COOLDOWN`). |
 | `setup_trusted_publishing` | Connects the package to `release.yml` (`npm trust github`, or the PyPI/crates.io settings page with the exact values). |
-| `tag_and_release` | Tags `v<version>`, pushes the branch and tag in one atomic push, and creates the GitHub release from the CHANGELOG, unless `release.yml` already does that. |
+| `tag_and_release` | Gated. Tags `v<version>`, pushes the branch and tag in one atomic push, and creates the GitHub release from the CHANGELOG, unless `release.yml` already does that. |
 | `watch_workflow` | Waits for the workflow run of the current commit (release by default) and returns the failing log if it fails. |
 | `bump_version` | Bumps the patch, minor or major version and adds a CHANGELOG entry, or turns the "Unreleased" section into the new version. |
 | `verify_install` | Installs from the real registry (or clones the repo, private ones included) into a new temp folder and runs your README steps one by one, stopping at the first that fails. |
@@ -135,6 +135,10 @@ The `publish_project` prompt takes optional `target`, `name`, `description`, `re
 
 ## Safety
 
+- `create_github_repo`, `tag_and_release` and `publish_package` are gated. Called without `confirm: true`, they do nothing and return `{"needsConfirm":true,"plan":[…]}` with the exact commands and the repo and visibility, the tag and commit, or the package and version. The `publish_project` prompt shows you that plan and waits for your yes before calling again with `confirm: true`.
+- A gated step refuses uncommitted changes (unless `allowDirty: true`) and anything the secret scan finds, and `publish_package` runs the registry's dry run before it publishes.
+- Every gated step that runs is logged as one JSON line (tool, arguments with secrets redacted, result and exit code) in `%LOCALAPPDATA%\publish-pilot\actions.log` on Windows, or `$XDG_STATE_HOME/publish-pilot/actions.log` (default `~/.local/state/publish-pilot/actions.log`) elsewhere. Set `PUBLISH_PILOT_LOG` to use another file.
+- Errors are compact JSON with a stable code: `{"error":{"code":"E_DIRTY_TREE","message":"…"}}`. The codes are `E_INPUT`, `E_NOT_FOUND`, `E_PRECONDITION`, `E_TOOL_MISSING`, `E_DIRTY_TREE`, `E_SECRETS_FOUND`, `E_CHECK_FAILED`, `E_COOLDOWN` (the 24-hour wait after a rate limit) and `E_INTERNAL`.
 - All command output is scanned, and tokens (GitHub, npm, PyPI, crates.io, AWS and others) are replaced with `***` before Claude sees them.
 - Commits and publishes are blocked when `.env` files, private keys or tokens would be included.
 - It never deletes, force-pushes or unpublishes anything, tags included. Failed releases are fixed with a new patch version instead. `run_command` refuses force-push, tag/repo/release deletion, `npm unpublish`, `cargo yank`, logout/token commands and recursive deletes.

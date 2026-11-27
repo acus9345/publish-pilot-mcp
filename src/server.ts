@@ -6,6 +6,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import { ListToolsRequestSchema, type ServerNotification, type ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { notify, openUrl } from "./desktop.js";
+import { errorJson } from "./errors.js";
 import { describeJob, getJob, listJobs, run, runShell, stopJob, waitForJob, writeToJob } from "./exec.js";
 import { checkCommand } from "./guard.js";
 import { checkOwnRepoNames, checkRepoName, findFreeName, firstFree, githubLogin, summarizeChecks } from "./names.js";
@@ -40,7 +41,8 @@ export const MAX_WAIT_SECONDS = 45;
 const PROGRESS_INTERVAL_MS = 15_000;
 
 /**
- * Wrap a handler: JSON output, and friendly errors instead of stack traces. While the tool runs,
+ * Wrap a handler: JSON output, and errors as compact JSON with a stable code
+ * (`{"error":{"code":"E_…","message":"…"}}`) instead of stack traces. While the tool runs,
  * it sends progress notifications when the client asked for them, so clients that extend their
  * timeout on progress don't cancel long installs or builds.
  */
@@ -59,8 +61,7 @@ function handler<A>(fn: (args: A) => Promise<unknown>): (args: A, extra?: Extra)
       const value = await fn(args);
       return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] };
     } catch (error) {
-      const message = error instanceof UserError || error instanceof TypeError || error instanceof Error ? error.message : String(error);
-      return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
+      return { content: [{ type: "text", text: JSON.stringify(errorJson(error)) }], isError: true };
     } finally {
       if (keepAlive) clearInterval(keepAlive);
     }
@@ -73,6 +74,8 @@ const targetArg = z.enum(["repo", "package", "both"]);
 const waitNote = `Max ${MAX_WAIT_SECONDS} s per call; call again while running`;
 const privateNote = "Private repo: Ubuntu-only CI to save Actions minutes";
 const shellNote = "List of commands (PowerShell on Windows, sh elsewhere)";
+// Outward tools return a plan unless confirm is true; the server instructions say so once.
+const gateArgs = { confirm: z.boolean().optional(), allowDirty: z.boolean().optional() };
 
 const abs = (dir: string): string => resolve(dir);
 const GITHUB_REPO_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/;
@@ -118,7 +121,7 @@ export function createServer(): McpServer {
     { name: "publish-pilot", version: VERSION },
     {
       instructions:
-        "Publishes projects to GitHub and npm, PyPI or crates.io. Start with the publish_project prompt or preflight. Logins and publishes return a job id; poll job_status. Never enter passwords or 2FA codes: the user does sign-in and Authorize/Approve/Save clicks.",
+        "Publishes projects to GitHub and npm, PyPI or crates.io. Start with the publish_project prompt or preflight. Gated tools (create_github_repo, tag_and_release, publish_package) only return a plan unless confirm is true: show the user the plan and call again with confirm: true only after their yes. They refuse uncommitted changes unless allowDirty. Errors are {error:{code,message}}. Logins and publishes return a job id; poll job_status. Never enter passwords or 2FA codes: the user does sign-in and Authorize/Approve/Save clicks.",
     },
   );
 
@@ -232,7 +235,7 @@ export function createServer(): McpServer {
     handler(async ({ id, waitSeconds, sendEnter, stop }) => {
       if (!id) return listJobs().map((j) => describeJob(j, 300));
       const job = getJob(id);
-      if (!job) throw new UserError(`No job with id ${id}. Call job_status without an id to list jobs.`);
+      if (!job) throw new UserError(`No job with id ${id}. Call job_status without an id to list jobs.`, "E_NOT_FOUND");
       if (stop) stopJob(job);
       if (sendEnter) writeToJob(job, "\n");
       await waitForJob(job, Math.min(waitSeconds, MAX_WAIT_SECONDS) * 1000);
@@ -345,32 +348,34 @@ export function createServer(): McpServer {
   server.registerTool(
     "create_github_repo",
     {
-      description: "Create the GitHub repo from the folder and push. If it is already this folder's origin, just pushes.",
+      description: "Gated. Create the GitHub repo from the folder and push (only push if it is already origin).",
       inputSchema: {
         dir: dirArg,
         name: z.string(),
         visibility: z.enum(["public", "private"]).default("public"),
         description: z.string().optional(),
+        ...gateArgs,
       },
       annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, name, visibility, description }) => createGithubRepo(abs(dir), name, visibility, description)),
+    handler(async ({ dir, name, visibility, description, confirm, allowDirty }) => createGithubRepo(abs(dir), name, visibility, description, { confirm, allowDirty })),
   );
 
   server.registerTool(
     "publish_package",
     {
       description:
-        "Publish to the registry; returns a job (npm approval opens in a terminal). Skips existing versions, and refuses for 24 h after an E429.",
+        "Gated. Publish; returns a job (npm approval opens in a terminal). Skips existing versions; refuses for 24 h after an E429.",
       inputSchema: {
         dir: dirArg,
         dryRun: z.boolean().default(false),
         openBrowser: z.boolean().default(true),
-        force: z.boolean().default(false).describe("Ignore the E429 wait; only if the user says the block was lifted"),
+        force: z.boolean().default(false).describe("Skip the E429 wait; only if the user says it was lifted"),
+        ...gateArgs,
       },
       annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, dryRun, openBrowser, force }) => publishPackage(abs(dir), { dryRun, openBrowser, force })),
+    handler(async ({ dir, dryRun, openBrowser, force, confirm, allowDirty }) => publishPackage(abs(dir), { dryRun, openBrowser, force, confirm, allowDirty })),
   );
 
   server.registerTool(
@@ -393,15 +398,16 @@ export function createServer(): McpServer {
     "tag_and_release",
     {
       description:
-        "Tag v<manifest version>, push branch and tag together, and create the GitHub release from CHANGELOG unless release.yml does. Never moves tags.",
+        "Gated. Tag v<version>, push branch and tag atomically, create the GitHub release from CHANGELOG unless release.yml does. Never moves tags.",
       inputSchema: {
         dir: dirArg,
         version: z.string().optional(),
         createRelease: z.boolean().optional(),
+        ...gateArgs,
       },
       annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, version, createRelease }) => tagAndRelease(abs(dir), { version, createRelease })),
+    handler(async ({ dir, version, createRelease, confirm, allowDirty }) => tagAndRelease(abs(dir), { version, createRelease, confirm, allowDirty })),
   );
 
   server.registerTool(

@@ -2,7 +2,7 @@ import { utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { startJob, waitForJob } from "../src/exec.js";
-import { lastRateLimit, npmLogErrors, publishPackage, recordRateLimit } from "../src/ops.js";
+import { UserError, lastRateLimit, npmLogErrors, publishPackage, recordRateLimit } from "../src/ops.js";
 import { tempDir } from "./helpers.js";
 
 const LOG = [
@@ -51,10 +51,10 @@ describe("rate-limit guard", () => {
     await writeFile(join(dir, "package.json"), JSON.stringify({ name, version: "0.1.0" }));
     const file = join(dir, "limits.json");
     await recordRateLimit(`npm:${name}`, new Date(Date.now() - 60 * 60 * 1000), file);
-    const result = await publishPackage(dir, { rateLimitFile: file, openBrowser: false });
-    expect(result).toMatchObject({ skipped: true, rateLimited: true });
-    expect(String(result.reason)).toMatch(/can extend the block/);
-    expect(new Date(String(result.retryAfter)).getTime()).toBeGreaterThan(Date.now() + 22 * 60 * 60 * 1000);
+    const error = await publishPackage(dir, { rateLimitFile: file, openBrowser: false, confirm: true }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UserError);
+    expect(error).toMatchObject({ code: "E_COOLDOWN", message: expect.stringMatching(/can extend the block/) });
+    expect(new Date(String((error as UserError).details?.retryAfter)).getTime()).toBeGreaterThan(Date.now() + 22 * 60 * 60 * 1000);
   });
 });
 
