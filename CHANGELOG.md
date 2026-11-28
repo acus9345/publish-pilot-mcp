@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-11-29
 
 Guardrails for the public steps, ported from [shipkit](https://github.com/acus9345/shipkit).
 
@@ -15,7 +15,7 @@ Guardrails for the public steps, ported from [shipkit](https://github.com/acus93
 
 ### Changed
 
-- Errors are compact JSON with a stable code, `{"error":{"code":"E_DIRTY_TREE","message":"…"}}`, instead of `Error: <text>`. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_PRECONDITION`, `E_TOOL_MISSING`, `E_DIRTY_TREE`, `E_SECRETS_FOUND`, `E_CHECK_FAILED`, `E_COOLDOWN`, `E_INTERNAL`.
+- Errors are compact JSON with a stable code, `{"error":{"code":"E_DIRTY_TREE","message":"??}}`, instead of `Error: <text>`. Codes: `E_INPUT`, `E_NOT_FOUND`, `E_PRECONDITION`, `E_TOOL_MISSING`, `E_DIRTY_TREE`, `E_SECRETS_FOUND`, `E_CHECK_FAILED`, `E_COOLDOWN`, `E_INTERNAL`.
 - The 24-hour wait after an E429 is now an `E_COOLDOWN` error (with `lastRateLimit` and `retryAfter` in `details`) instead of a `skipped` result.
 - The `publish_project` prompt runs each gated step without `confirm` first, shows the plan, waits for the user's yes, then calls it with `confirm: true`.
 
@@ -55,7 +55,7 @@ Found by using publish-pilot to create a private repo end to end.
 ### Added
 
 - `scaffold_project` `target` option. Repo-only projects get a clone-and-build README and a manifest that blocks registry publishing (`"private": true` for npm, `publish = false` for Rust, the `Private :: Do Not Upload` classifier for PyPI).
-- `private` option for `scaffold_project` and `add_workflows`: CI runs on Ubuntu only, because private repos pay for Actions minutes and Windows/macOS minutes count 2×/10×. `create_github_repo` warns when a private repo's CI would use them.
+- `private` option for `scaffold_project` and `add_workflows`: CI runs on Ubuntu only, because private repos pay for Actions minutes and Windows/macOS minutes count 2?/10?. `create_github_repo` warns when a private repo's CI would use them.
 
 ### Fixed
 
@@ -68,7 +68,7 @@ Found by using publish-pilot to create a private repo end to end.
 
 ### Fixed
 
-- README and `--help`: Windows install now uses `cmd /c npx`, because MCP clients can't start the `npx.cmd` shim directly (`ENOENT`/`EINVAL`). Claude Desktop's config is opened with Settings → Developer → Edit Config, since its location differs between installs.
+- README and `--help`: Windows install now uses `cmd /c npx`, because MCP clients can't start the `npx.cmd` shim directly (`ENOENT`/`EINVAL`). Claude Desktop's config is opened with Settings ??Developer ??Edit Config, since its location differs between installs.
 - `bump_version` without notes now turns the CHANGELOG's "Unreleased" section into the new version instead of adding a separate "Maintenance release" entry.
 
 ## [0.1.0] - 2026-10-17
