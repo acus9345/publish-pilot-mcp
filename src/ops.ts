@@ -11,6 +11,7 @@ import { guard, logAction, planResult, type GateOptions } from "./gate.js";
 import { checkRepoName, githubLogin } from "./names.js";
 import { authFor, type AuthInfo, type Registry } from "./preflight.js";
 import { scanFiles, scanProject, type SecretFinding } from "./secrets.js";
+import { EXAMPLE_LINE, EXAMPLE_MARKER } from "./scaffold.js";
 import { RELEASE_WORKFLOW_FILE } from "./workflows.js";
 
 export { UserError };
@@ -98,7 +99,8 @@ function brief(text: string): string | undefined {
  * user's own commands) keeps the command and the output tail.
  */
 function step(name: string, result: RunResult, opts: { full?: boolean; command?: string } = {}): StepResult {
-  const output = denoise([result.stdout, result.stderr].filter(Boolean).join("\n")) + (result.timedOut ? "\n(timed out)" : "");
+  // `output` keeps stdout and stderr in the order the command wrote them.
+  const output = denoise(result.output) + (result.timedOut ? "\n(timed out)" : "");
   if (result.ok && !opts.full) {
     const summary = brief(output);
     return summary ? { step: name, ok: true, output: summary } : { step: name, ok: true };
@@ -124,6 +126,25 @@ async function venvPython(dir: string): Promise<{ python: string; created?: Step
   if (existsSync(python)) return { python };
   const created = await run(process.platform === "win32" ? "python" : "python3", ["-m", "venv", ".venv"], { cwd: dir, timeoutMs: 180_000 });
   return { python, created: step("create virtualenv", created) };
+}
+
+/**
+ * The files in `dist/` built for this name and version. Older builds stay in dist/ after a
+ * version bump, and uploading them again makes twine fail with "File already exists".
+ */
+export function currentDistFiles(files: string[], name: string, version: string): string[] {
+  const v = version.toLowerCase();
+  // Wheels always use the normalised name (my_pkg); sdists from older backends may keep my-pkg.
+  const prefixes = [...new Set([name.replace(/[-_.]+/g, "_").toLowerCase(), name.toLowerCase()])].map((n) => `${n}-${v}`);
+  return files.filter((file) => {
+    const lower = file.toLowerCase();
+    return prefixes.some((p) => (lower.startsWith(`${p}-`) && lower.endsWith(".whl")) || lower === `${p}.tar.gz`);
+  });
+}
+
+async function pypiDist(dir: string, name: string, version: string): Promise<string[]> {
+  const all = existsSync(join(dir, "dist")) ? await readdir(join(dir, "dist")) : [];
+  return currentDistFiles(all, name, version).map((f) => `dist/${f}`);
 }
 
 /**
@@ -198,6 +219,8 @@ const JUNK = /(^|\/)(\.env(\..*)?|.*\.log|\.DS_Store|Thumbs\.db|node_modules\/.*
 export async function inspectPackage(dir: string): Promise<Record<string, unknown>> {
   const manifest = await requireManifest(dir);
   let files: string[] = [];
+  /** Paths, relative to `dir`, of source files that end up in the package, for the secret scan. */
+  let sourceFiles: string[] = [];
   const steps: StepResult[] = [];
   if (manifest.kind === "npm") {
     // `npm publish --dry-run --json` prints the same file list as `npm pack`, so one command
@@ -226,11 +249,19 @@ export async function inspectPackage(dir: string): Promise<Record<string, unknow
     if (created) steps.push(created);
     steps.push(step("install build tools", await run(python, ["-m", "pip", "install", "--upgrade", "build", "twine"], { cwd: dir, timeoutMs: 300_000 })));
     steps.push(step("build", await run(python, ["-m", "build"], { cwd: dir, timeoutMs: 300_000 })));
-    const dist = existsSync(join(dir, "dist")) ? (await readdir(join(dir, "dist"))).map((f) => `dist/${f}`) : [];
-    steps.push(step("twine check", await run(python, ["-m", "twine", "check", ...dist], { cwd: dir, timeoutMs: 120_000 })));
+    const dist = await pypiDist(dir, manifest.name, manifest.version);
+    if (dist.length === 0) steps.push({ step: "find dist files", command: "", ok: false, output: `No wheel or sdist for ${manifest.name} ${manifest.version} in dist/.` });
+    else steps.push(step("twine check", await run(python, ["-m", "twine", "check", ...dist], { cwd: dir, timeoutMs: 120_000 })));
     for (const archive of dist.filter((f) => f.endsWith(".whl"))) {
       const list = await run(python, ["-m", "zipfile", "-l", archive], { cwd: dir });
       files.push(...list.stdout.split(/\r?\n/).slice(1).map((l) => l.trim().split(/\s+/)[0] ?? "").filter(Boolean));
+    }
+    // The sdist holds the project's own files under "<name>-<version>/": map them back for the secret scan.
+    for (const archive of dist.filter((f) => f.endsWith(".tar.gz"))) {
+      const list = await run(python, ["-m", "tarfile", "-l", archive], { cwd: dir });
+      const entries = list.stdout.split(/\r?\n/).map((l) => l.trim().replace(/\/$/, "")).filter(Boolean);
+      const inProject = entries.map((e) => e.split("/").slice(1).join("/")).filter(Boolean);
+      sourceFiles.push(...inProject);
     }
   } else {
     const list = await run("cargo", ["package", "--list", "--allow-dirty"], { cwd: dir, timeoutMs: 300_000 });
@@ -238,14 +269,40 @@ export async function inspectPackage(dir: string): Promise<Record<string, unknow
     files = list.stdout.split(/\r?\n/).filter(Boolean);
     steps.push(step("cargo publish --dry-run", await run("cargo", ["publish", "--dry-run", "--allow-dirty"], { cwd: dir, timeoutMs: 600_000 })));
   }
-  const junk = files.filter((f) => JUNK.test(f.replace(/\\/g, "/")));
-  const secrets: SecretFinding[] = manifest.kind === "pypi" ? [] : await scanFiles(dir, files.filter((f) => existsSync(join(dir, f))));
+  if (manifest.kind !== "pypi") sourceFiles = files;
+  const junk = [...new Set([...files, ...sourceFiles])].filter((f) => JUNK.test(f.replace(/\\/g, "/")));
+  const shipped = [...new Set(sourceFiles)].filter((f) => existsSync(join(dir, f)));
+  const secrets: SecretFinding[] = await scanFiles(dir, shipped);
+  const examples = await filesContaining(dir, shipped, EXAMPLE_LINE);
   const problems = [
+    ...examples.map((f) => `${f} still has scaffold_project's example code (greet). Replace it with the real code and remove the "${EXAMPLE_MARKER}" line.`),
     ...junk.map((f) => `Junk file would be published: ${f}. Exclude it ("files" in package.json, .npmignore, or the manifest's include/exclude).`),
     ...secrets.map((s) => `Possible secret (${s.kind}) in ${s.file}${s.line ? `:${s.line}` : ""}. Remove it before publishing.`),
     ...steps.filter((s) => !s.ok).map((s) => `Step failed: ${s.step}. See its output.`),
   ];
-  return { package: manifest.name, version: manifest.version, ok: problems.length === 0, problems, files, steps };
+  return {
+    package: manifest.name,
+    version: manifest.version,
+    ok: problems.length === 0,
+    problems,
+    files,
+    ...(manifest.kind === "pypi" ? { sdistFiles: sourceFiles } : {}),
+    steps,
+  };
+}
+
+/** The files among `files` (relative to `dir`) whose text contains `needle`. Large files are skipped. */
+async function filesContaining(dir: string, files: string[], needle: string): Promise<string[]> {
+  const hits: string[] = [];
+  for (const file of files) {
+    try {
+      const info = await stat(join(dir, file));
+      if (info.isFile() && info.size < 1_000_000 && (await readFile(join(dir, file), "utf8")).includes(needle)) hits.push(file);
+    } catch {
+      // unreadable: not ours to judge
+    }
+  }
+  return hits;
 }
 
 /** `git init` (branch main) when needed, refuse if secrets would be committed, then commit everything. */
@@ -277,6 +334,17 @@ export async function gitCommit(dir: string, message: string): Promise<Record<st
 }
 
 /**
+ * What to do when the repo name is already taken on GitHub: push when this folder's origin is that
+ * repo; connect and push when it is empty and the folder has no origin (a create_github_repo that was
+ * interrupted after gh made the repo); otherwise refuse, so an unrelated repo is never touched.
+ */
+export function existingRepoAction(origin: string | null, url: string, isEmpty: boolean | null): "push" | "connect" | "refuse" {
+  const same = (a: string): boolean => a.replace(/\.git$/, "").replace(/\/$/, "").toLowerCase() === url.toLowerCase();
+  if (origin) return same(origin) ? "push" : "refuse";
+  return isEmpty === true ? "connect" : "refuse";
+}
+
+/**
  * Create the GitHub repo from the local folder and push. Refuses to touch an existing repo it
  * didn't create. Without `confirm` it returns the plan and does nothing.
  */
@@ -296,12 +364,30 @@ export async function createGithubRepo(dir: string, name: string, visibility: "p
   const facts = { repo: `${owner}/${name}`, visibility, commit: head.ok ? head.stdout : undefined };
   const logArgs = { dir, name, visibility, description };
   if (check.available === false) {
-    if (remote.ok && remote.stdout.replace(/\.git$/, "").toLowerCase() === url.toLowerCase()) {
+    const view = remote.ok ? null : await run("gh", ["repo", "view", `${owner}/${name}`, "--json", "isEmpty", "--jq", ".isEmpty"], { cwd: dir, timeoutMs: 30_000 });
+    const isEmpty = view?.ok ? view.stdout.trim() === "true" : null;
+    const action = existingRepoAction(remote.ok ? remote.stdout : null, url, isEmpty);
+    if (action !== "refuse") {
+      const addArgs = ["remote", "add", "origin", `${url}.git`];
       const pushArgs = ["push", "-u", "origin", "HEAD"];
-      if (!opts.confirm) return planResult([formatCommand("git", pushArgs)], { ...facts, alreadyExists: true });
+      const reused = action === "connect" ? { reusedEmptyRepo: true } : {};
+      if (!opts.confirm) {
+        const commands = [...(action === "connect" ? [formatCommand("git", addArgs)] : []), formatCommand("git", pushArgs)];
+        return planResult(commands, { ...facts, alreadyExists: true, ...reused });
+      }
+      const steps: StepResult[] = [];
+      if (action === "connect") {
+        const add = await run("git", addArgs, { cwd: dir });
+        steps.push(step("git remote add origin", add));
+        if (!add.ok) {
+          await logAction("create_github_repo", logArgs, { ok: false, exitCode: add.exitCode });
+          return { ok: false, url, steps };
+        }
+      }
       const push = await run("git", pushArgs, { cwd: dir, timeoutMs: 300_000 });
+      steps.push(step("git push", push));
       await logAction("create_github_repo", logArgs, { ok: push.ok, exitCode: push.exitCode });
-      return { ok: push.ok, alreadyExisted: true, url, steps: [step("git push", push)] };
+      return { ok: push.ok, alreadyExisted: true, ...reused, url, steps };
     }
     throw new UserError(`${check.reason ?? "That repo name is not available."} Pick another name (for example ${name}-kit) and call create_github_repo again.`);
   }
@@ -342,12 +428,27 @@ export async function versionExists(kind: ManifestKind, name: string, version: s
   }
 }
 
-/** Does any version of this npm package exist? `null` when unknown. */
-async function packageOnRegistry(name: string): Promise<boolean | null> {
+/**
+ * Is this npm package on the registry? `"staging"` while npm is still processing its first
+ * publish (only a `0.0.0-stage` placeholder is listed), `null` when unknown.
+ */
+export function npmPackageState(packument: unknown): boolean | "staging" {
+  const versions = packument && typeof packument === "object" ? (packument as { versions?: Record<string, { stub?: boolean }> }).versions : undefined;
+  const all = Object.entries(versions ?? {});
+  if (all.length === 0) return false;
+  return all.some(([version, info]) => !info?.stub && version !== "0.0.0-stage") ? true : "staging";
+}
+
+async function packageOnRegistry(name: string): Promise<boolean | "staging" | null> {
   try {
-    const response = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2F")}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+    // GET, not HEAD: the version list is needed to spot the placeholder. The abbreviated
+    // packument keeps it small.
+    const response = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2F")}`, {
+      headers: { Accept: "application/vnd.npm.install-v1+json" },
+      signal: AbortSignal.timeout(15_000),
+    });
     if (response.status === 404) return false;
-    return response.ok ? true : null;
+    return response.ok ? npmPackageState(await response.json()) : null;
   } catch {
     return null;
   }
@@ -455,10 +556,18 @@ export async function startLogin(service: "github" | Registry, openBrowser = tru
   };
 }
 
-/** How long to stay away from the registry after an E429. Every failed attempt can extend npm's block. */
+/** How long to stay away from a registry after it rate-limits publishing. Every failed attempt can extend the block. */
 export const RATE_LIMIT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const RATE_LIMIT_FILE = join(homedir(), ".publish-pilot", "rate-limits.json");
-const RATE_LIMITED = /E429|Too Many Requests|rate limit/i;
+/** npm (E429), twine ("429 Too Many Requests") and cargo ("status 429 Too Many Requests") rate-limit errors. */
+export const RATE_LIMITED = /E429|Too Many Requests|status 429|rate.?limit|published too many/i;
+
+/** Where to ask a registry to lift a rate limit. */
+const RATE_LIMIT_HELP: Record<ManifestKind, string> = {
+  npm: "npm support (https://www.npmjs.com/support)",
+  pypi: "PyPI support (https://pypi.org/help/)",
+  crates: "crates.io support (help@crates.io)",
+};
 
 /** When the registry last rate-limited publishing of `key` (e.g. "npm:my-pkg"), if recorded. */
 export async function lastRateLimit(key: string, file = RATE_LIMIT_FILE): Promise<Date | null> {
@@ -483,10 +592,19 @@ export async function recordRateLimit(key: string, when = new Date(), file = RAT
   await writeFile(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
+/** Once a publish job ends, record a rate limit (npm, twine or cargo) if it failed with one, so the next call waits. */
+export async function recordRateLimitOnFailure(job: Job, key: string, file = RATE_LIMIT_FILE): Promise<void> {
+  await waitForJob(job, RATE_LIMIT_COOLDOWN_MS);
+  if (job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(key, new Date(), file);
+}
+
+const NEVER_RETRY_429 = "Never retry after a 429 / rate-limit error: each failed attempt can extend the block, and publish_package will wait 24 hours.";
+
 /**
  * Publish the package in `dir`. Skips when the version is already on the registry, and refuses
- * while a recent E429 says to wait. Without `confirm` (and not a dry run) it returns the plan and
- * does nothing; with it, it checks the tree and secrets, runs the registry's dry run, then publishes.
+ * while a recent rate limit (npm, PyPI or crates.io) says to wait. Without `confirm` (and not a dry
+ * run) it returns the plan and does nothing; with it, it checks the tree and secrets, runs the
+ * registry's dry run, then publishes.
  */
 export async function publishPackage(
   dir: string,
@@ -502,7 +620,7 @@ export async function publishPackage(
   if (limitedAt && !opts.dryRun && !opts.force && Date.now() - limitedAt.getTime() < RATE_LIMIT_COOLDOWN_MS) {
     const retryAfter = new Date(limitedAt.getTime() + RATE_LIMIT_COOLDOWN_MS);
     throw new UserError(
-      `The registry rate-limited publishing ${manifest.name} at ${limitedAt.toISOString()}. Every failed attempt can extend the block, so publish-pilot waits 24 hours before trying again (after ${retryAfter.toISOString()}). Pass force: true only if the block is known to be lifted (for example, npm support confirmed it).`,
+      `The registry rate-limited publishing ${manifest.name} at ${limitedAt.toISOString()}. Every failed attempt can extend the block, so publish-pilot waits 24 hours before trying again (after ${retryAfter.toISOString()}). Pass force: true only if the block is known to be lifted (for example, ${RATE_LIMIT_HELP[manifest.kind]} confirmed it).`,
       "E_COOLDOWN",
       { lastRateLimit: limitedAt.toISOString(), retryAfter: retryAfter.toISOString() },
     );
@@ -517,13 +635,12 @@ export async function publishPackage(
     const [check] = plan;
     const dry = await run(check!.cmd, check!.args, { cwd: dir, timeoutMs: 600_000 });
     if (dry.notFound) throw new UserError(`${check!.cmd} is not installed. Run preflight to see what is missing.`, "E_TOOL_MISSING");
-    if (!dry.ok) throw new UserError("The publish dry run failed, so nothing was published. Fix the cause (see details), then call publish_package again.", "E_CHECK_FAILED", { command: dry.command, output: tail(denoise(`${dry.stdout}\n${dry.stderr}`)) });
+    if (!dry.ok) throw new UserError("The publish dry run failed, so nothing was published. Fix the cause (see details), then call publish_package again.", "E_CHECK_FAILED", { command: dry.command, output: tail(denoise(dry.output)) });
   }
-  // Log the real publish once it ends, and remember an E429 so the next call waits.
+  // Log the real publish once it ends, and remember a rate limit (npm, twine or cargo) so the next call waits.
   const watch = (job: Job): void => {
     if (opts.dryRun) return;
-    void waitForJob(job, RATE_LIMIT_COOLDOWN_MS).then(async () => {
-      if (job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(limitKey, new Date(), opts.rateLimitFile);
+    void recordRateLimitOnFailure(job, limitKey, opts.rateLimitFile).then(async () => {
       await logAction("publish_package", { dir, package: manifest.name, version: manifest.version, force: opts.force }, { ok: job.exitCode === 0, exitCode: job.exitCode });
     });
   };
@@ -538,40 +655,45 @@ export async function publishPackage(
       package: manifest.name,
       version: manifest.version,
       forUser: job.running
-        ? `${WINDOW_NOTE} Poll job_status; if it ends with an expired/401 error, call publish_package again for a fresh link. Never retry after E429 (rate limit): each failed attempt can extend the block.`
+        ? `${WINDOW_NOTE} Poll job_status; if it ends with an expired/401 error, call publish_package again for a fresh link. ${NEVER_RETRY_429}`
         : undefined,
+      next: opts.dryRun
+        ? undefined
+        : "npm stages new publishes: after the job succeeds, the version can take a minute or two to appear (a brand-new package first shows a 0.0.0-stage placeholder). Wait for it before setup_trusted_publishing or verify_install.",
     };
   }
   if (manifest.kind === "pypi") {
     const { python } = await venvPython(dir);
-    const dist = await distFiles(dir);
-    const job = startJob(python, ["-m", "twine", "upload", "--non-interactive", ...(opts.dryRun ? ["--repository", "testpypi"] : []), ...dist], { cwd: dir, label: "twine upload" });
+    const dist = await distFiles(dir, manifest);
+    // twine has no dry run: `twine check` validates exactly the files that would be uploaded.
+    const args = opts.dryRun ? ["-m", "twine", "check", ...dist] : ["-m", "twine", "upload", "--non-interactive", ...dist];
+    const job = startJob(python, args, { cwd: dir, label: opts.dryRun ? "twine check" : `twine upload ${manifest.name} ${manifest.version}` });
     watch(job);
-    return { ...(await settle(job, 60)), package: manifest.name, version: manifest.version };
+    return { ...(await settle(job, 60)), package: manifest.name, version: manifest.version, files: dist, forUser: opts.dryRun ? undefined : NEVER_RETRY_429 };
   }
-  const job = startJob("cargo", ["publish", ...(opts.dryRun ? ["--dry-run"] : [])], { cwd: dir, label: "cargo publish" });
+  const job = startJob("cargo", ["publish", ...(opts.dryRun ? ["--dry-run"] : [])], { cwd: dir, label: `cargo publish ${manifest.name} ${manifest.version}` });
   watch(job);
-  return { ...(await settle(job, 60)), package: manifest.name, version: manifest.version };
+  return { ...(await settle(job, 60)), package: manifest.name, version: manifest.version, forUser: opts.dryRun ? undefined : NEVER_RETRY_429 };
 }
 
 const npmAccess = (name: string): string[] => (name.startsWith("@") ? ["--access", "public"] : []);
 
-/** The built files twine uploads. */
-async function distFiles(dir: string): Promise<string[]> {
-  const dist = existsSync(join(dir, "dist")) ? (await readdir(join(dir, "dist"))).map((f) => `dist/${f}`) : [];
-  if (dist.length === 0) throw new UserError("dist/ is empty. Run run_checks (it builds) or inspect_package first.", "E_PRECONDITION");
+/** The built files twine uploads: only this version's wheel and sdist (see currentDistFiles). */
+async function distFiles(dir: string, manifest: { name: string; version: string }): Promise<string[]> {
+  const dist = await pypiDist(dir, manifest.name, manifest.version);
+  if (dist.length === 0) throw new UserError(`dist/ has no wheel or sdist for ${manifest.name} ${manifest.version}. Run run_checks (it builds) or inspect_package first.`, "E_PRECONDITION");
   return dist;
 }
 
 /** A real publish, as the plan shows it: the registry's dry run, then the publish itself. */
-async function publishCommands(dir: string, manifest: { kind: ManifestKind; name: string }): Promise<{ cmd: string; args: string[] }[]> {
+async function publishCommands(dir: string, manifest: { kind: ManifestKind; name: string; version: string }): Promise<{ cmd: string; args: string[] }[]> {
   if (manifest.kind === "npm") {
     const args = ["publish", ...npmAccess(manifest.name)];
     return [{ cmd: "npm", args: [...args, "--dry-run"] }, { cmd: "npm", args }];
   }
   if (manifest.kind === "pypi") {
     const python = venvPythonPath(dir);
-    const dist = await distFiles(dir);
+    const dist = await distFiles(dir, manifest);
     return [
       { cmd: python, args: ["-m", "twine", "check", ...dist] },
       { cmd: python, args: ["-m", "twine", "upload", "--non-interactive", ...dist] },
@@ -594,6 +716,15 @@ export async function setupTrustedPublishing(dir: string, repo: string, workflow
       return {
         ok: false,
         reason: "npm can only add a trusted publisher to a package that already exists. Publish the first version with publish_package, then call this again.",
+        page,
+        values,
+      };
+    }
+    if (packageExists === "staging") {
+      return {
+        ok: false,
+        staging: true,
+        reason: "npm is still processing the first publish (only a 0.0.0-stage placeholder is listed). Wait a minute or two, then call this again.",
         page,
         values,
       };

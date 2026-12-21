@@ -11,6 +11,7 @@ import { describeJob, getJob, listJobs, run, runShell, stopJob, waitForJob, writ
 import { checkCommand } from "./guard.js";
 import { checkOwnRepoNames, checkRepoName, findFreeName, firstFree, githubLogin, summarizeChecks } from "./names.js";
 import {
+  RATE_LIMITED,
   UserError,
   bumpVersion,
   createGithubRepo,
@@ -44,7 +45,8 @@ const PROGRESS_INTERVAL_MS = 15_000;
  * Wrap a handler: JSON output, and errors as compact JSON with a stable code
  * (`{"error":{"code":"E_…","message":"…"}}`) instead of stack traces. While the tool runs,
  * it sends progress notifications when the client asked for them, so clients that extend their
- * timeout on progress don't cancel long installs or builds.
+ * timeout on progress don't cancel long installs or builds. A result with `ok: false` (a failed
+ * check, push or verify) is flagged as an error so clients and the model don't read it as a success.
  */
 function handler<A>(fn: (args: A) => Promise<unknown>): (args: A, extra?: Extra) => Promise<ToolResult> {
   return async (args: A, extra?: Extra) => {
@@ -59,7 +61,8 @@ function handler<A>(fn: (args: A) => Promise<unknown>): (args: A, extra?: Extra)
         : undefined;
     try {
       const value = await fn(args);
-      return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] };
+      const failed = Boolean(value) && typeof value === "object" && (value as { ok?: unknown }).ok === false;
+      return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(failed ? { isError: true } : {}) };
     } catch (error) {
       return { content: [{ type: "text", text: JSON.stringify(errorJson(error)) }], isError: true };
     } finally {
@@ -83,8 +86,8 @@ const GITHUB_REPO_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/;
 /** Explain common ways a login or publish job ends badly, and what to do next. */
 export function jobHint(running: boolean, exitCode: number | null, output: string): string | undefined {
   if (running || exitCode === 0) return undefined;
-  if (/E429|Too Many Requests|rate limit/i.test(output)) {
-    return "The registry rate-limited publishing (npm caps how many packages and versions an account can publish, and does not say the limit). Nothing was published. Do NOT retry soon: each failed attempt can extend the block. publish_package now refuses for 24 hours; tell the user, and wait, or ask npm support (https://www.npmjs.com/support) to lift it.";
+  if (RATE_LIMITED.test(output)) {
+    return "The registry rate-limited publishing (npm, PyPI and crates.io cap how many packages and versions an account can publish in a short time, and do not say the limit). Nothing was published. Do NOT retry soon: each failed attempt can extend the block. publish_package now refuses for 24 hours; tell the user, and wait, or ask the registry's support to lift it.";
   }
   if (/E403.*(previously published|cannot publish over)/i.test(output)) return "This version already exists. Run bump_version, commit, and publish the new version.";
   if (/E403|E404/.test(output) && /similar to existing|too similar/i.test(output)) return "npm rejected the name as too similar to an existing package. Use check_names to pick another name (a scoped @you/name always works).";
@@ -271,7 +274,7 @@ export function createServer(): McpServer {
       const [name, email] = await Promise.all([run("git", ["config", "user.name"]), run("git", ["config", "user.email"])]);
       const author = name.stdout ? `${name.stdout}${email.stdout ? ` <${email.stdout}>` : ""}` : undefined;
       const result = await scaffoldProject({ ...args, dir: abs(args.dir), author });
-      return { ...result, author: author ?? "(git config user.name not set)", next: "Write the real code and tests, then run_checks." };
+      return { ...result, author: author ?? "(git config user.name not set)", next: "Replace the example greet() code, tests, README usage and CLI help with the real code, then run_checks. inspect_package flags the example if it would be published." };
     }),
   );
 
@@ -365,12 +368,12 @@ export function createServer(): McpServer {
     "publish_package",
     {
       description:
-        "Gated. Publish; returns a job (npm approval opens in a terminal). Skips existing versions; refuses for 24 h after an E429.",
+        "Gated. Publish; returns a job (npm approval opens in a terminal). Skips existing versions; refuses for 24 h after a 429.",
       inputSchema: {
         dir: dirArg,
         dryRun: z.boolean().default(false),
         openBrowser: z.boolean().default(true),
-        force: z.boolean().default(false).describe("Skip the E429 wait; only if the user says it was lifted"),
+        force: z.boolean().default(false).describe("Skip the 429 wait; only if the user says it was lifted"),
         ...gateArgs,
       },
       annotations: { destructiveHint: false },
