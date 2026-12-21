@@ -2,24 +2,33 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { addChangelogEntry, bumpSemver, changelogSection, readManifest, writeManifestVersion, type BumpLevel, type ManifestKind } from "./changelog.js";
+import { clearCache } from "./cache.js";
+import { addChangelogEntry, bumpSemver, changelogSection, promoteUnreleased, readManifest, writeManifestVersion, type BumpLevel, type ManifestKind } from "./changelog.js";
 import { openUrl } from "./desktop.js";
-import { describeJob, run, runShell, startJob, startTerminalJob, waitForJob, type Job, type RunResult } from "./exec.js";
+import { UserError } from "./errors.js";
+import { describeJob, formatCommand, run, runShell, startJob, startTerminalJob, waitForJob, type Job, type RunResult } from "./exec.js";
+import { guard, logAction, planResult, type GateOptions } from "./gate.js";
 import { checkRepoName, githubLogin } from "./names.js";
-import { authFor, type Registry } from "./preflight.js";
+import { authFor, type AuthInfo, type Registry } from "./preflight.js";
 import { scanFiles, scanProject, type SecretFinding } from "./secrets.js";
 import { EXAMPLE_MARKER } from "./scaffold.js";
 import { RELEASE_WORKFLOW_FILE } from "./workflows.js";
 
-/** Thrown for problems the user (or model) can fix; the message says how. */
-export class UserError extends Error {}
+export { UserError };
 
+/** A missing login, or a missing CLI when that is why the login check failed. */
+function authError(auth: AuthInfo, then: string): UserError {
+  return new UserError(`${auth.detail} ${then}`, /not installed/.test(auth.detail) ? "E_TOOL_MISSING" : "E_PRECONDITION");
+}
+
+/** One step of a tool's work. Successful steps carry only a short summary, to keep results small. */
 export interface StepResult {
   step: string;
-  command: string;
   ok: boolean;
   skipped?: boolean;
-  output: string;
+  /** Only for failed steps and the user's own commands. */
+  command?: string;
+  output?: string;
 }
 
 interface PackResult {
@@ -71,22 +80,49 @@ function tail(text: string, chars = 3000): string {
   return text.length > chars ? `…${text.slice(-chars)}` : text;
 }
 
-function step(name: string, result: RunResult): StepResult {
-  const output = result.output;
-  return { step: name, command: result.command, ok: result.ok, output: tail(result.timedOut ? `${output}\n(timed out)` : output) };
+/** npm 12 announces every script it runs and lists the tarball on stderr; none of it helps the model. */
+const NOISE = /^npm (notice|warn run)\b.*$|^npm error A complete log of this run can be found in.*$/gm;
+
+/** Tool output without npm chatter and blank lines. */
+export function denoise(text: string): string {
+  return text.replace(NOISE, "").replace(/\n{2,}/g, "\n").trim();
+}
+
+/** The last couple of lines, which usually hold the summary ("added 3 packages", "pass 9"). */
+function brief(text: string): string | undefined {
+  const last = text.split("\n").filter((l) => l.trim()).slice(-2).join("\n");
+  return last ? (last.length > 200 ? `…${last.slice(-200)}` : last) : undefined;
+}
+
+/**
+ * Report a finished command. A success keeps only a brief summary; a failure (or `full`, for the
+ * user's own commands) keeps the command and the output tail.
+ */
+function step(name: string, result: RunResult, opts: { full?: boolean; command?: string } = {}): StepResult {
+  // `output` keeps stdout and stderr in the order the command wrote them.
+  const output = denoise(result.output) + (result.timedOut ? "\n(timed out)" : "");
+  if (result.ok && !opts.full) {
+    const summary = brief(output);
+    return summary ? { step: name, ok: true, output: summary } : { step: name, ok: true };
+  }
+  return { step: name, ok: result.ok, command: opts.command ?? result.command, output: tail(output) };
 }
 
 async function requireManifest(dir: string): Promise<{ kind: ManifestKind; name: string; version: string }> {
-  if (!existsSync(dir)) throw new UserError(`The folder ${dir} does not exist. Pass the project folder as 'dir'.`);
+  if (!existsSync(dir)) throw new UserError(`The folder ${dir} does not exist. Pass the project folder as 'dir'.`, "E_NOT_FOUND");
   const manifest = await readManifest(dir);
-  if (!manifest) throw new UserError(`No package.json, pyproject.toml or Cargo.toml in ${dir}. Run scaffold_project first or pass the right folder.`);
+  if (!manifest) throw new UserError(`No package.json, pyproject.toml or Cargo.toml in ${dir}. Run scaffold_project first or pass the right folder.`, "E_NOT_FOUND");
   if (!manifest.name) throw new UserError(`The manifest in ${dir} has no name. Add a "name" field.`);
   return manifest;
 }
 
+function venvPythonPath(dir: string): string {
+  return process.platform === "win32" ? join(dir, ".venv", "Scripts", "python.exe") : join(dir, ".venv", "bin", "python");
+}
+
 /** Path to the Python inside the project's .venv, creating the venv when needed. */
 async function venvPython(dir: string): Promise<{ python: string; created?: StepResult }> {
-  const python = process.platform === "win32" ? join(dir, ".venv", "Scripts", "python.exe") : join(dir, ".venv", "bin", "python");
+  const python = venvPythonPath(dir);
   if (existsSync(python)) return { python };
   const created = await run(process.platform === "win32" ? "python" : "python3", ["-m", "venv", ".venv"], { cwd: dir, timeoutMs: 180_000 });
   return { python, created: step("create virtualenv", created) };
@@ -111,7 +147,21 @@ async function pypiDist(dir: string, name: string, version: string): Promise<str
   return currentDistFiles(all, name, version).map((f) => `dist/${f}`);
 }
 
-/** Install, lint, build and test. Stops at the first failing step. */
+/**
+ * Is node_modules already installed from the current package.json and lockfile? npm writes
+ * node_modules/.package-lock.json after every install, so it is newer than both when nothing changed.
+ */
+export async function npmInstallCurrent(dir: string): Promise<boolean> {
+  try {
+    const installed = (await stat(join(dir, "node_modules", ".package-lock.json"))).mtimeMs;
+    const inputs = await Promise.all(["package.json", "package-lock.json"].map((f) => stat(join(dir, f)).then((s) => s.mtimeMs, () => 0)));
+    return inputs.every((m) => m <= installed);
+  } catch {
+    return false;
+  }
+}
+
+/** Scan for secrets, install, lint, build and test. Stops at the first failing step. */
 export async function runChecks(dir: string): Promise<{ ok: boolean; steps: StepResult[] }> {
   const manifest = await requireManifest(dir);
   const steps: StepResult[] = [];
@@ -120,17 +170,27 @@ export async function runChecks(dir: string): Promise<{ ok: boolean; steps: Step
     steps.push(result);
     return result.ok;
   };
+  const findings = await scanProject(dir);
+  if (findings.length > 0) {
+    steps.push({ step: "secrets", ok: false, output: findings.map((f) => `${f.kind}: ${f.file}${f.line ? `:${f.line}` : ""}`).join("\n") });
+    return { ok: false, steps };
+  }
   if (manifest.kind === "npm") {
     const pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as { scripts?: Record<string, string> };
     const scripts = pkg.scripts ?? {};
-    const installArgs = existsSync(join(dir, "package-lock.json")) ? ["ci"] : ["install"];
-    if (!(await go("install", "npm", installArgs))) return { ok: false, steps };
-    for (const script of ["lint", "typecheck", "build", "test"]) {
-      if (!scripts[script]) {
-        steps.push({ step: script, command: `npm run ${script}`, ok: true, skipped: true, output: `No "${script}" script in package.json.` });
-        continue;
-      }
-      if (!(await go(script, "npm", ["run", script]))) return { ok: false, steps };
+    if (await npmInstallCurrent(dir)) steps.push({ step: "install", ok: true, skipped: true, output: "node_modules is up to date" });
+    else if (!(await go("install", "npm", existsSync(join(dir, "package-lock.json")) ? ["ci"] : ["install"]))) return { ok: false, steps };
+    const script = async (name: string): Promise<StepResult> =>
+      scripts[name] ? step(name, await run("npm", ["run", name], { cwd: dir, timeoutMs: 600_000 })) : { step: name, ok: true, skipped: true, output: "no script" };
+    // Lint and typecheck don't depend on each other, so they run at the same time.
+    steps.push(...(await Promise.all([script("lint"), script("typecheck")])));
+    if (steps.some((s) => !s.ok)) return { ok: false, steps };
+    // Many test scripts build first (`npm run build && …` or a pretest hook); don't build twice.
+    const testBuilds = /\bnpm run build\b/.test(scripts.test ?? "") || /\bbuild\b/.test(scripts.pretest ?? "");
+    for (const name of ["build", "test"]) {
+      const result = name === "build" && testBuilds && scripts.test ? { step: "build", ok: true, skipped: true, output: "runs as part of test" } : await script(name);
+      steps.push(result);
+      if (!result.ok) return { ok: false, steps };
     }
     return { ok: true, steps };
   }
@@ -163,15 +223,27 @@ export async function inspectPackage(dir: string): Promise<Record<string, unknow
   let sourceFiles: string[] = [];
   const steps: StepResult[] = [];
   if (manifest.kind === "npm") {
-    const pack = await run("npm", ["pack", "--dry-run", "--json"], { cwd: dir, timeoutMs: 300_000 });
-    steps.push({ ...step("npm pack --dry-run", pack), output: pack.ok ? "(file list parsed below)" : tail(pack.stderr) });
-    const parsed = pack.ok ? parsePackJson(pack.stdout) : null;
-    if (pack.ok && !parsed) steps.push({ step: "parse file list", command: "", ok: false, output: tail(pack.stdout) });
+    // `npm publish --dry-run --json` prints the same file list as `npm pack`, so one command
+    // (and one prepack build) does both. It refuses an already published version; then pack lists the files.
+    const publish = await run("npm", ["publish", "--dry-run", "--json", ...(manifest.name.startsWith("@") ? ["--access", "public"] : [])], { cwd: dir, timeoutMs: 300_000 });
+    let parsed = publish.ok ? parsePackJson(publish.stdout) : null;
+    const published = !publish.ok && /previously published|cannot publish over/i.test(publish.stdout + publish.stderr);
+    steps.push(
+      publish.ok
+        ? { step: "npm publish --dry-run", ok: true }
+        : published
+          ? { step: "npm publish --dry-run", ok: false, output: `${manifest.version} is already on npm. Run bump_version before publishing.` }
+          : step("npm publish --dry-run", publish),
+    );
+    if (!parsed) {
+      const pack = await run("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: dir, timeoutMs: 300_000 });
+      parsed = pack.ok ? parsePackJson(pack.stdout) : null;
+      if (!parsed) steps.push({ ...step("npm pack --dry-run", pack), ok: false, output: tail(denoise(pack.stderr || pack.stdout)) });
+    }
     if (parsed) {
       files = parsed.files.map((f) => f.path);
-      steps.push({ step: "size", command: "", ok: true, output: `${parsed.size} bytes packed, ${parsed.unpackedSize} bytes unpacked, ${files.length} files` });
+      steps.push({ step: "size", ok: true, output: `${parsed.size} bytes packed, ${parsed.unpackedSize} bytes unpacked, ${files.length} files` });
     }
-    steps.push(step("npm publish --dry-run", await run("npm", ["publish", "--dry-run", ...(manifest.name.startsWith("@") ? ["--access", "public"] : [])], { cwd: dir, timeoutMs: 300_000 })));
   } else if (manifest.kind === "pypi") {
     const { python, created } = await venvPython(dir);
     if (created) steps.push(created);
@@ -242,7 +314,7 @@ export async function gitCommit(dir: string, message: string): Promise<Record<st
     steps.push(step("git init", init));
     if (!init.ok) return { ok: false, steps };
   }
-  if (!existsSync(join(dir, ".gitignore"))) throw new UserError("There is no .gitignore. Add one (scaffold_project creates it) so node_modules, build output and .env files are not committed.");
+  if (!existsSync(join(dir, ".gitignore"))) throw new UserError("There is no .gitignore. Add one (scaffold_project creates it) so node_modules, build output and .env files are not committed.", "E_PRECONDITION");
   const findings = await scanProject(dir);
   if (findings.length > 0) {
     return {
@@ -272,37 +344,71 @@ export function existingRepoAction(origin: string | null, url: string, isEmpty: 
   return isEmpty === true ? "connect" : "refuse";
 }
 
-/** Create the GitHub repo from the local folder and push. Refuses to touch an existing repo it didn't create. */
-export async function createGithubRepo(dir: string, name: string, visibility: "public" | "private", description?: string): Promise<Record<string, unknown>> {
-  const auth = await authFor("github");
-  if (!auth.loggedIn) throw new UserError(`${auth.detail} The repo can be created once you are logged in.`);
-  const owner = await githubLogin();
-  if (!owner) throw new UserError("Could not read your GitHub username from gh. Run `gh auth status` to check the login.");
-  if (!existsSync(join(dir, ".git"))) throw new UserError("This folder is not a git repo yet. Run git_commit first.");
-  const remote = await run("git", ["remote", "get-url", "origin"], { cwd: dir });
+/**
+ * Create the GitHub repo from the local folder and push. Refuses to touch an existing repo it
+ * didn't create. Without `confirm` it returns the plan and does nothing.
+ */
+export async function createGithubRepo(dir: string, name: string, visibility: "public" | "private", description?: string, opts: GateOptions = {}): Promise<Record<string, unknown>> {
+  if (!existsSync(join(dir, ".git"))) throw new UserError("This folder is not a git repo yet. Run git_commit first.", "E_PRECONDITION");
+  const [auth, owner, remote, head] = await Promise.all([
+    authFor("github"),
+    githubLogin(),
+    run("git", ["remote", "get-url", "origin"], { cwd: dir }),
+    run("git", ["rev-parse", "--short", "HEAD"], { cwd: dir }),
+    guard(dir, opts.allowDirty),
+  ]);
+  if (!auth.loggedIn) throw authError(auth, "The repo can be created once you are logged in.");
+  if (!owner) throw new UserError("Could not read your GitHub username from gh. Run `gh auth status` to check the login.", "E_PRECONDITION");
   const check = await checkRepoName(owner, name);
   const url = `https://github.com/${owner}/${name}`;
+  const facts = { repo: `${owner}/${name}`, visibility, commit: head.ok ? head.stdout : undefined };
+  const logArgs = { dir, name, visibility, description };
   if (check.available === false) {
     const view = remote.ok ? null : await run("gh", ["repo", "view", `${owner}/${name}`, "--json", "isEmpty", "--jq", ".isEmpty"], { cwd: dir, timeoutMs: 30_000 });
     const isEmpty = view?.ok ? view.stdout.trim() === "true" : null;
     const action = existingRepoAction(remote.ok ? remote.stdout : null, url, isEmpty);
-    const steps: StepResult[] = [];
-    if (action === "connect") {
-      const add = await run("git", ["remote", "add", "origin", `${url}.git`], { cwd: dir });
-      steps.push(step("git remote add origin", add));
-      if (!add.ok) return { ok: false, url, steps };
-    }
     if (action !== "refuse") {
-      const push = await run("git", ["push", "-u", "origin", "HEAD"], { cwd: dir, timeoutMs: 300_000 });
+      const addArgs = ["remote", "add", "origin", `${url}.git`];
+      const pushArgs = ["push", "-u", "origin", "HEAD"];
+      const reused = action === "connect" ? { reusedEmptyRepo: true } : {};
+      if (!opts.confirm) {
+        const commands = [...(action === "connect" ? [formatCommand("git", addArgs)] : []), formatCommand("git", pushArgs)];
+        return planResult(commands, { ...facts, alreadyExists: true, ...reused });
+      }
+      const steps: StepResult[] = [];
+      if (action === "connect") {
+        const add = await run("git", addArgs, { cwd: dir });
+        steps.push(step("git remote add origin", add));
+        if (!add.ok) {
+          await logAction("create_github_repo", logArgs, { ok: false, exitCode: add.exitCode });
+          return { ok: false, url, steps };
+        }
+      }
+      const push = await run("git", pushArgs, { cwd: dir, timeoutMs: 300_000 });
       steps.push(step("git push", push));
-      return { ok: push.ok, alreadyExisted: true, ...(action === "connect" ? { reusedEmptyRepo: true } : {}), url, steps };
+      await logAction("create_github_repo", logArgs, { ok: push.ok, exitCode: push.exitCode });
+      return { ok: push.ok, alreadyExisted: true, ...reused, url, steps };
     }
     throw new UserError(`${check.reason ?? "That repo name is not available."} Pick another name (for example ${name}-kit) and call create_github_repo again.`);
   }
   const args = ["repo", "create", name, `--${visibility}`, "--source", ".", "--remote", "origin", "--push"];
   if (description) args.push("--description", description);
+  if (!opts.confirm) return planResult([formatCommand("gh", args)], facts);
   const create = await run("gh", args, { cwd: dir, timeoutMs: 300_000 });
-  return { ok: create.ok, url, visibility, steps: [step("gh repo create", create)] };
+  await logAction("create_github_repo", logArgs, { ok: create.ok, exitCode: create.exitCode });
+  const costHint = visibility === "private" ? await privateCiCostHint(dir) : undefined;
+  return { ok: create.ok, url, visibility, steps: [step("gh repo create", create)], ...(costHint ? { costHint } : {}) };
+}
+
+/** For private repos, warn when ci.yml runs on Windows/macOS, which bill Actions minutes at 2x/10x. */
+export async function privateCiCostHint(dir: string): Promise<string | undefined> {
+  const file = join(dir, ".github", "workflows", "ci.yml");
+  if (!existsSync(file)) return undefined;
+  // Ignore comments: the Ubuntu-only workflow mentions the other runners in a comment.
+  const yaml = (await readFile(file, "utf8")).replace(/(^|\s)#.*$/gm, "$1");
+  const runners = ["windows-latest", "macos-latest"].filter((os) => yaml.includes(os));
+  if (runners.length === 0) return undefined;
+  return `This private repo's CI also runs on ${runners.join(" and ")}. Private repos pay for Actions minutes, and Windows minutes count 2x and macOS 10x, so each push costs several times an Ubuntu-only run. To run CI on Ubuntu only, call add_workflows with private: true and overwrite: true, then commit.`;
 }
 
 /** Is `name@version` already on the registry? `null` when unknown. */
@@ -314,7 +420,7 @@ export async function versionExists(kind: ManifestKind, name: string, version: s
         ? `https://pypi.org/pypi/${name}/${version}/json`
         : `https://crates.io/api/v1/crates/${name}/${version}`;
   try {
-    const response = await fetch(url, { headers: { "User-Agent": "publish-pilot-mcp" }, signal: AbortSignal.timeout(15_000) });
+    const response = await fetch(url, { method: "HEAD", headers: { "User-Agent": "publish-pilot-mcp" }, signal: AbortSignal.timeout(15_000) });
     if (response.status === 404) return false;
     return response.ok ? true : null;
   } catch {
@@ -335,7 +441,12 @@ export function npmPackageState(packument: unknown): boolean | "staging" {
 
 async function packageOnRegistry(name: string): Promise<boolean | "staging" | null> {
   try {
-    const response = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2F")}`, { signal: AbortSignal.timeout(15_000) });
+    // GET, not HEAD: the version list is needed to spot the placeholder. The abbreviated
+    // packument keeps it small.
+    const response = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2F")}`, {
+      headers: { Accept: "application/vnd.npm.install-v1+json" },
+      signal: AbortSignal.timeout(15_000),
+    });
     if (response.status === 404) return false;
     return response.ok ? npmPackageState(await response.json()) : null;
   } catch {
@@ -404,6 +515,8 @@ async function settle(job: Job, seconds = 25): Promise<Record<string, unknown>> 
 
 /** Start a browser login for a service. Returns a job to poll with job_status. */
 export async function startLogin(service: "github" | Registry, openBrowser = true): Promise<Record<string, unknown>> {
+  // Check for real: a remembered login may have expired, which is often why login was called.
+  clearCache("auth:");
   const auth = await authFor(service);
   if (auth.loggedIn) return { alreadyLoggedIn: true, ...auth };
   if (service === "github") {
@@ -479,17 +592,18 @@ export async function recordRateLimit(key: string, when = new Date(), file = RAT
   await writeFile(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
-/** Record a rate limit if `job` (a real publish) ends with one, so the next publish_package waits. */
-export function recordRateLimitOnFailure(job: Job, key: string, file = RATE_LIMIT_FILE): Promise<void> {
-  return waitForJob(job, RATE_LIMIT_COOLDOWN_MS).then(async () => {
-    if (!job.running && job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(key, new Date(), file);
-  });
-}
-
 const NEVER_RETRY_429 = "Never retry after a 429 / rate-limit error: each failed attempt can extend the block, and publish_package will wait 24 hours.";
 
-/** Publish the package in `dir`. Skips when the version is already on the registry or a recent rate limit says to wait. */
-export async function publishPackage(dir: string, opts: { dryRun?: boolean; openBrowser?: boolean; force?: boolean; rateLimitFile?: string } = {}): Promise<Record<string, unknown>> {
+/**
+ * Publish the package in `dir`. Skips when the version is already on the registry, and refuses
+ * while a recent rate limit (npm, PyPI or crates.io) says to wait. Without `confirm` (and not a dry
+ * run) it returns the plan and does nothing; with it, it checks the tree and secrets, runs the
+ * registry's dry run, then publishes.
+ */
+export async function publishPackage(
+  dir: string,
+  opts: { dryRun?: boolean; openBrowser?: boolean; force?: boolean; rateLimitFile?: string } & GateOptions = {},
+): Promise<Record<string, unknown>> {
   const manifest = await requireManifest(dir);
   const exists = await versionExists(manifest.kind, manifest.name, manifest.version);
   if (exists && !opts.dryRun) {
@@ -499,22 +613,34 @@ export async function publishPackage(dir: string, opts: { dryRun?: boolean; open
   const limitedAt = await lastRateLimit(limitKey, opts.rateLimitFile);
   if (limitedAt && !opts.dryRun && !opts.force && Date.now() - limitedAt.getTime() < RATE_LIMIT_COOLDOWN_MS) {
     const retryAfter = new Date(limitedAt.getTime() + RATE_LIMIT_COOLDOWN_MS);
-    return {
-      skipped: true,
-      rateLimited: true,
-      lastRateLimit: limitedAt.toISOString(),
-      retryAfter: retryAfter.toISOString(),
-      reason: `The registry rate-limited publishing ${manifest.name} at ${limitedAt.toISOString()}. Every failed attempt can extend the block, so publish-pilot waits 24 hours before trying again (after ${retryAfter.toISOString()}). Pass force: true only if the block is known to be lifted (for example, ${RATE_LIMIT_HELP[manifest.kind]} confirmed it).`,
-    };
+    throw new UserError(
+      `The registry rate-limited publishing ${manifest.name} at ${limitedAt.toISOString()}. Every failed attempt can extend the block, so publish-pilot waits 24 hours before trying again (after ${retryAfter.toISOString()}). Pass force: true only if the block is known to be lifted (for example, ${RATE_LIMIT_HELP[manifest.kind]} confirmed it).`,
+      "E_COOLDOWN",
+      { lastRateLimit: limitedAt.toISOString(), retryAfter: retryAfter.toISOString() },
+    );
   }
   const auth = await authFor(manifest.kind);
-  if (!auth.loggedIn && !opts.dryRun) throw new UserError(`${auth.detail} Then call publish_package again.`);
+  if (!auth.loggedIn && !opts.dryRun) throw authError(auth, "Then call publish_package again.");
   const openBrowser = opts.openBrowser ?? true;
+  if (!opts.dryRun) {
+    await guard(dir, opts.allowDirty);
+    const plan = await publishCommands(dir, manifest);
+    if (!opts.confirm) return planResult(plan.map((c) => formatCommand(c.cmd, c.args)), { package: manifest.name, version: manifest.version, registry: manifest.kind });
+    const [check] = plan;
+    const dry = await run(check!.cmd, check!.args, { cwd: dir, timeoutMs: 600_000 });
+    if (dry.notFound) throw new UserError(`${check!.cmd} is not installed. Run preflight to see what is missing.`, "E_TOOL_MISSING");
+    if (!dry.ok) throw new UserError("The publish dry run failed, so nothing was published. Fix the cause (see details), then call publish_package again.", "E_CHECK_FAILED", { command: dry.command, output: tail(denoise(dry.output)) });
+  }
+  // Log the real publish once it ends, and remember a rate limit (npm, twine or cargo) so the next call waits.
   const watch = (job: Job): void => {
-    if (!opts.dryRun) void recordRateLimitOnFailure(job, limitKey, opts.rateLimitFile);
+    if (opts.dryRun) return;
+    void waitForJob(job, RATE_LIMIT_COOLDOWN_MS).then(async () => {
+      if (job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(limitKey, new Date(), opts.rateLimitFile);
+      await logAction("publish_package", { dir, package: manifest.name, version: manifest.version, force: opts.force }, { ok: job.exitCode === 0, exitCode: job.exitCode });
+    });
   };
   if (manifest.kind === "npm") {
-    const args = ["publish", ...(manifest.name.startsWith("@") ? ["--access", "public"] : []), ...(opts.dryRun ? ["--dry-run"] : [])];
+    const args = ["publish", ...npmAccess(manifest.name), ...(opts.dryRun ? ["--dry-run"] : [])];
     const label = `npm publish ${manifest.name}@${manifest.version}`;
     const job = opts.dryRun ? startJob("npm", args, { cwd: dir, label }) : npmApprovalJob(args, dir, label, openBrowser);
     watch(job);
@@ -533,8 +659,7 @@ export async function publishPackage(dir: string, opts: { dryRun?: boolean; open
   }
   if (manifest.kind === "pypi") {
     const { python } = await venvPython(dir);
-    const dist = await pypiDist(dir, manifest.name, manifest.version);
-    if (dist.length === 0) throw new UserError(`dist/ has no wheel or sdist for ${manifest.name} ${manifest.version}. Run run_checks (it builds) or inspect_package first.`);
+    const dist = await distFiles(dir, manifest);
     // twine has no dry run: `twine check` validates exactly the files that would be uploaded.
     const args = opts.dryRun ? ["-m", "twine", "check", ...dist] : ["-m", "twine", "upload", "--non-interactive", ...dist];
     const job = startJob(python, args, { cwd: dir, label: opts.dryRun ? "twine check" : `twine upload ${manifest.name} ${manifest.version}` });
@@ -544,6 +669,32 @@ export async function publishPackage(dir: string, opts: { dryRun?: boolean; open
   const job = startJob("cargo", ["publish", ...(opts.dryRun ? ["--dry-run"] : [])], { cwd: dir, label: `cargo publish ${manifest.name} ${manifest.version}` });
   watch(job);
   return { ...(await settle(job, 60)), package: manifest.name, version: manifest.version, forUser: opts.dryRun ? undefined : NEVER_RETRY_429 };
+}
+
+const npmAccess = (name: string): string[] => (name.startsWith("@") ? ["--access", "public"] : []);
+
+/** The built files twine uploads: only this version's wheel and sdist (see currentDistFiles). */
+async function distFiles(dir: string, manifest: { name: string; version: string }): Promise<string[]> {
+  const dist = await pypiDist(dir, manifest.name, manifest.version);
+  if (dist.length === 0) throw new UserError(`dist/ has no wheel or sdist for ${manifest.name} ${manifest.version}. Run run_checks (it builds) or inspect_package first.`, "E_PRECONDITION");
+  return dist;
+}
+
+/** A real publish, as the plan shows it: the registry's dry run, then the publish itself. */
+async function publishCommands(dir: string, manifest: { kind: ManifestKind; name: string; version: string }): Promise<{ cmd: string; args: string[] }[]> {
+  if (manifest.kind === "npm") {
+    const args = ["publish", ...npmAccess(manifest.name)];
+    return [{ cmd: "npm", args: [...args, "--dry-run"] }, { cmd: "npm", args }];
+  }
+  if (manifest.kind === "pypi") {
+    const python = venvPythonPath(dir);
+    const dist = await distFiles(dir, manifest);
+    return [
+      { cmd: python, args: ["-m", "twine", "check", ...dist] },
+      { cmd: python, args: ["-m", "twine", "upload", "--non-interactive", ...dist] },
+    ];
+  }
+  return [{ cmd: "cargo", args: ["publish", "--dry-run"] }, { cmd: "cargo", args: ["publish"] }];
 }
 
 /** Connect the package to the GitHub release workflow with trusted publishing (OIDC). */
@@ -594,32 +745,74 @@ export async function setupTrustedPublishing(dir: string, repo: string, workflow
   return { ok: true, page, values, forUser: "Under Trusted Publishing add a GitHub configuration with these values, then save. The crate must already exist (publish 0.1.0 once with publish_package)." };
 }
 
-/** Tag `v<version>` (from the manifest unless given), push branch and tag, optionally create the GitHub release. */
-export async function tagAndRelease(dir: string, opts: { version?: string; createRelease?: boolean } = {}): Promise<Record<string, unknown>> {
+/** True when .github/workflows/release.yml runs on tags and creates a GitHub release itself. */
+export async function releaseWorkflowCreatesRelease(dir: string): Promise<boolean> {
+  const file = join(dir, ".github", "workflows", RELEASE_WORKFLOW_FILE);
+  if (!existsSync(file)) return false;
+  const yaml = await readFile(file, "utf8");
+  return /\btags:/.test(yaml) && /gh release create|softprops\/action-gh-release|actions\/create-release/.test(yaml);
+}
+
+/**
+ * Tag `v<version>` (from the manifest unless given), push branch and tag, and create the GitHub
+ * release unless release.yml does it (or `createRelease` says otherwise). Without `confirm` it
+ * returns the plan and does nothing.
+ */
+export async function tagAndRelease(dir: string, opts: { version?: string; createRelease?: boolean } & GateOptions = {}): Promise<Record<string, unknown>> {
   const manifest = await requireManifest(dir);
   const version = (opts.version ?? manifest.version).replace(/^v/, "");
-  if (version !== manifest.version) throw new UserError(`The manifest says ${manifest.version} but you asked for ${version}. Run bump_version first so they match.`);
+  if (version !== manifest.version) throw new UserError(`The manifest says ${manifest.version} but you asked for ${version}. Run bump_version first so they match.`, "E_PRECONDITION");
   const tag = `v${version}`;
-  const steps: StepResult[] = [];
-  const status = await run("git", ["status", "--porcelain"], { cwd: dir });
-  if (status.stdout) throw new UserError("There are uncommitted changes. Commit them with git_commit before tagging.");
-  const existing = await run("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`], { cwd: dir });
-  if (!existing.ok) steps.push(step("git tag", await run("git", ["tag", "-a", tag, "-m", tag], { cwd: dir })));
-  steps.push(step("push branch", await run("git", ["push", "origin", "HEAD"], { cwd: dir, timeoutMs: 300_000 })));
-  steps.push(step("push tag", await run("git", ["push", "origin", tag], { cwd: dir, timeoutMs: 300_000 })));
-  if (opts.createRelease) {
-    const view = await run("gh", ["release", "view", tag], { cwd: dir });
-    if (view.ok) steps.push({ step: "gh release create", command: "", ok: true, skipped: true, output: `Release ${tag} already exists.` });
-    else {
-      const changelog = existsSync(join(dir, "CHANGELOG.md")) ? await readFile(join(dir, "CHANGELOG.md"), "utf8") : "";
-      const notes = changelogSection(changelog, version) ?? `Release ${tag}`;
-      const notesFile = join(await mkdtemp(join(tmpdir(), "publish-pilot-")), "notes.md");
-      await writeFile(notesFile, notes);
-      steps.push(step("gh release create", await run("gh", ["release", "create", tag, "--title", tag, "--notes-file", notesFile, "--verify-tag"], { cwd: dir, timeoutMs: 120_000 })));
-    }
+  const git = (...args: string[]): Promise<RunResult> => run("git", args, { cwd: dir });
+  const [existing, branch, remote, workflowReleases] = await Promise.all([
+    git("rev-parse", "-q", "--verify", `refs/tags/${tag}`),
+    git("rev-parse", "--abbrev-ref", "HEAD"),
+    git("remote", "get-url", "origin"),
+    releaseWorkflowCreatesRelease(dir),
+    guard(dir, opts.allowDirty),
+  ]);
+  // An existing tag is pushed as it is, never moved, so the plan shows the commit it points at.
+  const commit = await git("rev-parse", "--short", existing.ok ? `${tag}^{commit}` : "HEAD");
+  const createRelease = opts.createRelease ?? !workflowReleases;
+  const releaseExists = createRelease && (await run("gh", ["release", "view", tag], { cwd: dir })).ok;
+  const tagArgs = ["tag", "-a", tag, "-m", tag];
+  // One atomic push: a single connection, and the tag (which starts the release) never lands without its commit.
+  const pushArgs = ["push", "--atomic", "origin", "HEAD", `refs/tags/${tag}`];
+  const releaseArgs = (notesFile: string): string[] => ["release", "create", tag, "--title", tag, "--notes-file", notesFile, "--verify-tag"];
+  const repo = remote.stdout.replace(/\.git$/, "");
+  if (!opts.confirm) {
+    const plan = [...(existing.ok ? [] : [formatCommand("git", tagArgs)]), formatCommand("git", pushArgs)];
+    if (createRelease && !releaseExists) plan.push(formatCommand("gh", releaseArgs("<CHANGELOG notes>")));
+    const release = !createRelease ? (workflowReleases ? "by release.yml" : "none") : releaseExists ? "exists" : "gh release create";
+    return planResult(plan, { tag, commit: commit.stdout, branch: branch.stdout, repo, release });
   }
-  const remote = await run("git", ["remote", "get-url", "origin"], { cwd: dir });
-  return { ok: steps.every((s) => s.ok), tag, repo: remote.stdout.replace(/\.git$/, ""), steps };
+  const steps: StepResult[] = [];
+  const results: RunResult[] = [];
+  const go = async (name: string, cmd: string, args: string[], timeoutMs?: number): Promise<void> => {
+    const result = await run(cmd, args, { cwd: dir, timeoutMs });
+    results.push(result);
+    steps.push(step(name, result));
+  };
+  if (!existing.ok) await go("git tag", "git", tagArgs);
+  await go("push branch and tag", "git", pushArgs, 300_000);
+  if (!createRelease) {
+    steps.push({
+      step: "gh release create",
+      ok: true,
+      skipped: true,
+      output: workflowReleases ? "release.yml creates the GitHub release when the tag arrives; watch it with watch_workflow." : "Not requested.",
+    });
+  } else if (releaseExists) steps.push({ step: "gh release create", ok: true, skipped: true, output: `Release ${tag} already exists.` });
+  else {
+    const changelog = existsSync(join(dir, "CHANGELOG.md")) ? await readFile(join(dir, "CHANGELOG.md"), "utf8") : "";
+    const notes = changelogSection(changelog, version) ?? `Release ${tag}`;
+    const notesFile = join(await mkdtemp(join(tmpdir(), "publish-pilot-")), "notes.md");
+    await writeFile(notesFile, notes);
+    await go("gh release create", "gh", releaseArgs(notesFile), 120_000);
+  }
+  const ok = steps.every((s) => s.ok);
+  await logAction("tag_and_release", { dir, tag, commit: commit.stdout, createRelease }, { ok, exitCode: results.find((r) => !r.ok)?.exitCode ?? 0 });
+  return { ok, tag, repo, steps };
 }
 
 interface RunInfo {
@@ -632,6 +825,34 @@ interface RunInfo {
   headSha: string;
   event: string;
 }
+
+/**
+ * Shorten `gh run view --log-failed` output. Each line is "job<TAB>step<TAB>timestamp text"; keep
+ * the text, name each step once, and drop ANSI group markers.
+ */
+export function compactRunLog(log: string): string {
+  const out: string[] = [];
+  let current = "";
+  for (const line of log.split(/\r?\n/)) {
+    const match = /^([^\t]*)\t([^\t]*)\t(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?(.*)$/.exec(line);
+    if (!match) {
+      if (line.trim()) out.push(line);
+      continue;
+    }
+    const [, job, stepName, text] = match;
+    const label = `${job} / ${stepName}`;
+    if (label !== current) {
+      out.push(`## ${label}`);
+      current = label;
+    }
+    const clean = text!.replace(/^##\[(group|endgroup)\]/, "").trimEnd();
+    if (clean) out.push(clean);
+  }
+  return out.join("\n");
+}
+
+/** How often watch_workflow re-checks a running workflow. */
+const WATCH_POLL_MS = 5_000;
 
 /** Pick the run to report: for `ref` (branch or tag) if given, and for commit `sha` if given. */
 export function pickRun(runs: RunInfo[], ref?: string, sha?: string): RunInfo | undefined {
@@ -651,44 +872,79 @@ export async function watchWorkflow(dir: string, workflow = RELEASE_WORKFLOW_FIL
   for (;;) {
     const args = ["run", "list", "--workflow", workflow, "--limit", "20", "--json", "databaseId,status,conclusion,url,displayTitle,headBranch,headSha,event"];
     const list = await run("gh", args, { cwd: dir, timeoutMs: 30_000 });
-    if (!list.ok) throw new UserError(`Could not list workflow runs: ${list.stderr || list.stdout}. Check that the repo exists on GitHub and gh is logged in.`);
+    if (!list.ok) throw new UserError(`Could not list workflow runs: ${list.stderr || list.stdout}. Check that the repo exists on GitHub and gh is logged in.`, "E_PRECONDITION");
     latest = pickRun(JSON.parse(list.stdout || "[]") as RunInfo[], ref, sha);
     if (latest?.status === "completed" || Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(10_000, Math.max(0, deadline - Date.now()))));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(WATCH_POLL_MS, Math.max(0, deadline - Date.now()))));
   }
   if (!latest) {
     return { found: false, commit: sha, hint: `No run of ${workflow} for commit ${sha?.slice(0, 7) ?? "HEAD"}${ref ? ` on ${ref}` : ""} yet. Runs can take a few seconds to appear after a push; call again. If it never appears, check the workflow's 'on:' triggers.` };
   }
-  const result: Record<string, unknown> = { found: true, ...latest };
+  const result: Record<string, unknown> = { found: true, status: latest.status, conclusion: latest.conclusion || undefined, ref: latest.headBranch, url: latest.url };
   if (latest.status !== "completed") result.hint = "Still running. Call watch_workflow again.";
   else if (latest.conclusion !== "success") {
     const logs = await run("gh", ["run", "view", String(latest.databaseId), "--log-failed"], { cwd: dir, timeoutMs: 60_000 });
-    result.failedLog = tail(logs.stdout || logs.stderr, 6000);
+    result.failedLog = tail(compactRunLog(logs.stdout || logs.stderr), 6000);
     result.hint = "Fix the cause, then bump_version (patch), commit, and tag_and_release the new version. Never delete or move the old tag.";
   }
   return result;
 }
 
-/** Bump the manifest version and add a CHANGELOG entry. Does not commit. */
+/**
+ * Bump the manifest version and record it in the CHANGELOG: explicit `notes` become a new
+ * entry; without notes, a non-empty "Unreleased" section becomes the new version. Does not commit.
+ */
 export async function bumpVersion(dir: string, level: BumpLevel, notes: string): Promise<Record<string, unknown>> {
   const manifest = await requireManifest(dir);
   const next = bumpSemver(manifest.version, level);
   const changed = await writeManifestVersion(dir, next);
   const changelogPath = join(dir, "CHANGELOG.md");
   const current = existsSync(changelogPath) ? await readFile(changelogPath, "utf8") : "# Changelog\n";
-  await writeFile(changelogPath, addChangelogEntry(current, next, notes || "### Fixed\n\n- Maintenance release."));
+  const promoted = notes.trim() ? null : promoteUnreleased(current, next);
+  await writeFile(changelogPath, promoted ?? addChangelogEntry(current, next, notes || "### Fixed\n\n- Maintenance release."));
   changed.push("CHANGELOG.md");
   if (manifest.kind === "crates") await run("cargo", ["update", "--workspace"], { cwd: dir, timeoutMs: 120_000 });
-  return { from: manifest.version, to: next, changed, next: "Commit with git_commit, then tag_and_release." };
+  return {
+    from: manifest.version,
+    to: next,
+    changed,
+    changelog: promoted ? "Unreleased notes became this version." : "Added a new entry.",
+    next: "Commit with git_commit, then tag_and_release.",
+  };
 }
 
-/** Install from the real registry (or clone from GitHub) into a fresh temp folder and run a command there. */
+/**
+ * Run commands one at a time in the platform shell, stopping at the first failure. A single
+ * PowerShell line joined with ';' would keep going after a failed command and report the last
+ * command's result, which hides failures.
+ */
+export async function runCommandList(commands: string | readonly string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }): Promise<{ ok: boolean; steps: StepResult[]; hint?: string }> {
+  const list = typeof commands === "string" ? [commands] : [...commands];
+  const steps: StepResult[] = [];
+  for (const [index, command] of list.entries()) {
+    const result = step(list.length === 1 ? "command" : `command ${index + 1}/${list.length}`, await runShell(command, { cwd: opts.cwd, timeoutMs: 600_000, env: opts.env }), { full: true, command });
+    steps.push(result);
+    if (!result.ok) {
+      const skipped = list.slice(index + 1);
+      if (skipped.length) steps.push({ step: "not run", command: skipped.join("\n"), ok: false, skipped: true, output: "Skipped because the command above failed." });
+      return { ok: false, steps };
+    }
+  }
+  const joined = typeof commands === "string" && /;|\n|&&/.test(commands);
+  return {
+    ok: true,
+    steps,
+    hint: joined ? "Only the last command's result counts in a joined command line. Pass a list of commands so each one is checked." : undefined,
+  };
+}
+
+/** Install from the real registry (or clone from GitHub) into a fresh temp folder and run commands there. */
 export async function verifyInstall(opts: {
   registry?: Registry;
   name?: string;
   version?: string;
   repoUrl?: string;
-  command: string;
+  command: string | string[];
 }): Promise<Record<string, unknown>> {
   const dir = await mkdtemp(join(tmpdir(), "publish-pilot-verify-"));
   const steps: StepResult[] = [];
@@ -699,14 +955,21 @@ export async function verifyInstall(opts: {
   };
   if (opts.repoUrl) {
     if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(opts.repoUrl.replace(/\.git$/, ""))) throw new UserError("repoUrl must look like https://github.com/owner/repo.");
-    if (!(await add("git clone", run("git", ["clone", opts.repoUrl, "project"], { cwd: dir, timeoutMs: 300_000 })))) return { ok: false, dir, steps };
-    const ok = await add("command", runShell(opts.command, { cwd: join(dir, "project"), timeoutMs: 600_000 }));
-    return { ok, dir: join(dir, "project"), steps };
+    if (!(await add("git clone", run("git", ["clone", opts.repoUrl, "project"], { cwd: dir, timeoutMs: 300_000 })))) {
+      const failed = steps[steps.length - 1]!;
+      if (/Authentication|could not read Username|not found|403/i.test(failed.output ?? "")) {
+        failed.output = (failed.output ?? "") + "\nFor a private repo, git needs your GitHub login: run `gh auth setup-git` once, then try again.";
+      }
+      return { ok: false, dir, steps };
+    }
+    const result = await runCommandList(opts.command, { cwd: join(dir, "project") });
+    return { ok: result.ok, dir: join(dir, "project"), steps: [...steps, ...result.steps], hint: result.hint };
   }
   if (!opts.registry || !opts.name) throw new UserError("Pass either repoUrl, or registry and name.");
   const spec = opts.version ? `${opts.name}@${opts.version}` : opts.name;
   if (opts.registry === "npm") {
-    if (!(await add("npm init", run("npm", ["init", "-y"], { cwd: dir })))) return { ok: false, dir, steps };
+    // A minimal package.json is all `npm init -y` would add, without starting npm.
+    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "publish-pilot-verify", version: "1.0.0", private: true }));
     if (!(await add("npm install", run("npm", ["install", spec, "--registry", "https://registry.npmjs.org/"], { cwd: dir, timeoutMs: 300_000 })))) return { ok: false, dir, steps };
   } else if (opts.registry === "pypi") {
     const { python, created } = await venvPython(dir);
@@ -724,11 +987,8 @@ export async function verifyInstall(opts: {
       : opts.registry === "pypi"
         ? join(dir, ".venv", process.platform === "win32" ? "Scripts" : "bin")
         : undefined;
-  const ok = await add(
-    "command",
-    runShell(opts.command, { cwd: opts.registry === "crates" ? join(dir, "verify-app") : dir, timeoutMs: 600_000, env: binDir ? prependPath(binDir) : undefined }),
-  );
-  return { ok, dir, steps };
+  const result = await runCommandList(opts.command, { cwd: opts.registry === "crates" ? join(dir, "verify-app") : dir, env: binDir ? prependPath(binDir) : undefined });
+  return { ok: result.ok, dir, steps: [...steps, ...result.steps], hint: result.hint };
 }
 
 /** Environment with `dir` prepended to PATH, respecting Windows' case-insensitive "Path" key. */

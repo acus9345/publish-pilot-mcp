@@ -2,8 +2,8 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createServer, jobHint } from "../src/server.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { MAX_WAIT_SECONDS, createServer, jobHint } from "../src/server.js";
 import { tempDir } from "./helpers.js";
 
 let client: Client;
@@ -37,13 +37,11 @@ describe("MCP server", () => {
         "job_status",
         "login",
         "notify",
-        "open_url",
         "preflight",
         "publish_package",
         "run_checks",
         "run_command",
         "scaffold_project",
-        "scan_secrets",
         "setup_trusted_publishing",
         "tag_and_release",
         "verify_install",
@@ -59,30 +57,39 @@ describe("MCP server", () => {
     expect(body).toContain("Publish to: both");
     expect(body).toContain("Package name and short description: ASK");
     expect(body).toContain("Never delete, force-push or unpublish");
+    expect(body).toMatch(/without confirm.*plan[\s\S]*Wait for it[\s\S]*confirm: true/);
   });
 
   it("refuses destructive commands with a helpful message", async () => {
     const result = await client.callTool({ name: "run_command", arguments: { command: "git push --force" } });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/^Error: Refused.*new version/);
+    const { error } = JSON.parse(text(result)) as { error: { code: string; message: string } };
+    expect(error.code).toBe("E_INPUT");
+    expect(error.message).toMatch(/^Refused.*new version/);
   });
 
-  it("refuses to open non-registry URLs", async () => {
-    const result = await client.callTool({ name: "open_url", arguments: { url: "https://example.com" } });
-    expect(JSON.parse(text(result))).toMatchObject({ opened: false });
+  it("keeps the tool list small", async () => {
+    const { tools } = await client.listTools();
+    for (const tool of tools) {
+      expect(tool.inputSchema).not.toHaveProperty("$schema");
+      expect(tool).not.toHaveProperty("execution");
+    }
+    // About 3.6 characters per token: stay under about 2,400 tokens for all tools (0.3.0 used about 4,700).
+    expect(JSON.stringify(tools).length).toBeLessThan(8_800);
   });
 
-  it("scans for secrets", async () => {
+  it("run_checks stops at secrets before running anything", async () => {
     const dir = await tempDir();
+    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "x", version: "1.0.0" }));
     await writeFile(join(dir, ".env"), "X=1");
-    const result = await client.callTool({ name: "scan_secrets", arguments: { dir } });
-    expect(JSON.parse(text(result))).toMatchObject({ clean: false, findings: [{ file: ".env" }] });
+    const result = await client.callTool({ name: "run_checks", arguments: { dir } });
+    expect(JSON.parse(text(result))).toMatchObject({ ok: false, steps: [{ step: "secrets", ok: false }] });
   });
 
   it("gives a friendly error for a folder without a manifest", async () => {
     const result = await client.callTool({ name: "run_checks", arguments: { dir: await tempDir() } });
     expect(result.isError).toBe(true);
-    expect(text(result)).toMatch(/No package.json.*scaffold_project/);
+    expect(JSON.parse(text(result))).toMatchObject({ error: { code: "E_NOT_FOUND", message: expect.stringMatching(/No package.json.*scaffold_project/) } });
   });
 
   it("validates arguments", async () => {
@@ -114,6 +121,39 @@ describe("MCP server", () => {
     expect(jobHint(true, null, "E429")).toBeUndefined();
     expect(jobHint(false, 0, "E429")).toBeUndefined();
     expect(jobHint(false, 1, "something else")).toBeUndefined();
+  });
+
+  it("returns long waits before common 60-second client timeouts", async () => {
+    expect(MAX_WAIT_SECONDS).toBeLessThan(60);
+    const { tools } = await client.listTools();
+    for (const name of ["job_status", "watch_workflow"]) {
+      const schema = tools.find((t) => t.name === name)!.inputSchema as unknown as { properties: { waitSeconds: { description: string } } };
+      expect(schema.properties.waitSeconds.description).toMatch(/Max 45 s/);
+    }
+  });
+
+  it("sends progress notifications during long calls when asked", async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await createServer().connect(serverTransport);
+    const progressClient = new Client({ name: "progress", version: "0.0.0" });
+    await progressClient.connect(clientTransport);
+    const dir = await tempDir();
+    const updates: number[] = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const call = progressClient.callTool(
+        { name: "run_command", arguments: { command: 'node -e "setTimeout(() => {}, 300)"', cwd: dir } },
+        undefined,
+        { onprogress: (p) => updates.push(p.progress) },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      vi.advanceTimersByTime(31_000);
+      await call;
+    } finally {
+      vi.useRealTimers();
+      await progressClient.close();
+    }
+    expect(updates).toEqual([1, 2]);
   });
 
   it("lists jobs (none yet)", async () => {

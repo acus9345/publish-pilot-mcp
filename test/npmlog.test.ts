@@ -2,7 +2,7 @@ import { utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { startJob, waitForJob } from "../src/exec.js";
-import { RATE_LIMITED, lastRateLimit, npmLogErrors, publishPackage, recordRateLimit, recordRateLimitOnFailure } from "../src/ops.js";
+import { RATE_LIMITED, UserError, lastRateLimit, npmLogErrors, publishPackage, recordRateLimit } from "../src/ops.js";
 import { tempDir } from "./helpers.js";
 
 const LOG = [
@@ -51,10 +51,10 @@ describe("rate-limit guard", () => {
     await writeFile(join(dir, "package.json"), JSON.stringify({ name, version: "0.1.0" }));
     const file = join(dir, "limits.json");
     await recordRateLimit(`npm:${name}`, new Date(Date.now() - 60 * 60 * 1000), file);
-    const result = await publishPackage(dir, { rateLimitFile: file, openBrowser: false });
-    expect(result).toMatchObject({ skipped: true, rateLimited: true });
-    expect(String(result.reason)).toMatch(/can extend the block/);
-    expect(new Date(String(result.retryAfter)).getTime()).toBeGreaterThan(Date.now() + 22 * 60 * 60 * 1000);
+    const error = await publishPackage(dir, { rateLimitFile: file, openBrowser: false, confirm: true }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UserError);
+    expect(error).toMatchObject({ code: "E_COOLDOWN", message: expect.stringMatching(/can extend the block/) });
+    expect(new Date(String((error as UserError).details?.retryAfter)).getTime()).toBeGreaterThan(Date.now() + 22 * 60 * 60 * 1000);
   });
 
   it("publish_package also waits after a PyPI rate limit", async () => {
@@ -63,9 +63,9 @@ describe("rate-limit guard", () => {
     await writeFile(join(dir, "pyproject.toml"), `[project]\nname = "${name}"\nversion = "0.1.0"\n`);
     const file = join(dir, "limits.json");
     await recordRateLimit(`pypi:${name}`, new Date(), file);
-    const result = await publishPackage(dir, { rateLimitFile: file, openBrowser: false });
-    expect(result).toMatchObject({ skipped: true, rateLimited: true });
-    expect(String(result.reason)).toContain("PyPI support");
+    const error = await publishPackage(dir, { rateLimitFile: file, openBrowser: false, confirm: true }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UserError);
+    expect(error).toMatchObject({ code: "E_COOLDOWN", message: expect.stringContaining("PyPI support") });
   });
 
   it.each([
@@ -79,16 +79,6 @@ describe("rate-limit guard", () => {
   it("does not mistake other failures for a rate limit", () => {
     expect(RATE_LIMITED.test("ERROR    HTTPError: 400 Bad Request\nFile already exists ('x-0.1.0.tar.gz', with blake2_256 hash '4290aa')")).toBe(false);
     expect(RATE_LIMITED.test("Packaged 429 files, 3.6KiB")).toBe(false);
-  });
-
-  it("records a rate limit when a publish job fails with one, and not otherwise", async () => {
-    const file = join(await tempDir(), "limits.json");
-    const fail = startJob(process.execPath, ["-e", "console.error('HTTPError: 429 Too Many Requests'); process.exit(1)"], { label: "t" });
-    await recordRateLimitOnFailure(fail, "pypi:a", file);
-    expect(await lastRateLimit("pypi:a", file)).not.toBeNull();
-    const ok = startJob(process.execPath, ["-e", "console.log('rate limit docs')"], { label: "t" });
-    await recordRateLimitOnFailure(ok, "pypi:b", file);
-    expect(await lastRateLimit("pypi:b", file)).toBeNull();
   });
 });
 

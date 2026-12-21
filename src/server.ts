@@ -2,11 +2,14 @@ import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { ListToolsRequestSchema, type ServerNotification, type ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { notify, openUrl } from "./desktop.js";
+import { errorJson } from "./errors.js";
 import { describeJob, getJob, listJobs, run, runShell, stopJob, waitForJob, writeToJob } from "./exec.js";
 import { checkCommand } from "./guard.js";
-import { checkRepoName, findFreeName, githubLogin } from "./names.js";
+import { checkOwnRepoNames, checkRepoName, findFreeName, firstFree, githubLogin, summarizeChecks } from "./names.js";
 import {
   RATE_LIMITED,
   UserError,
@@ -23,37 +26,62 @@ import {
   watchWorkflow,
 } from "./ops.js";
 import { playbook } from "./playbook.js";
-import { checkTool, installCommand, preflight, TOOL_CATALOG } from "./preflight.js";
+import { checkTool, compactPreflight, installCommand, npmAuth, preflight, TOOL_CATALOG } from "./preflight.js";
 import { scaffoldProject } from "./scaffold.js";
-import { scanProject } from "./secrets.js";
 import { CI_WORKFLOW_FILE, RELEASE_WORKFLOW_FILE, ciWorkflow, releaseWorkflow, repoOnlyReleaseWorkflow } from "./workflows.js";
 import { VERSION } from "./version.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 /**
- * Wrap a handler: JSON output, and friendly errors instead of stack traces. A result with
- * `ok: false` (a failed check, push or verify) is flagged as an error so clients and the
- * model don't read it as a success.
+ * Longest a single call waits for a job or workflow. Many MCP clients cancel a tool call after
+ * 60 seconds, so waiting tools return before that and say to call again.
  */
-function handler<A>(fn: (args: A) => Promise<unknown>): (args: A) => Promise<ToolResult> {
-  return async (args: A) => {
+export const MAX_WAIT_SECONDS = 45;
+const PROGRESS_INTERVAL_MS = 15_000;
+
+/**
+ * Wrap a handler: JSON output, and errors as compact JSON with a stable code
+ * (`{"error":{"code":"E_…","message":"…"}}`) instead of stack traces. While the tool runs,
+ * it sends progress notifications when the client asked for them, so clients that extend their
+ * timeout on progress don't cancel long installs or builds. A result with `ok: false` (a failed
+ * check, push or verify) is flagged as an error so clients and the model don't read it as a success.
+ */
+function handler<A>(fn: (args: A) => Promise<unknown>): (args: A, extra?: Extra) => Promise<ToolResult> {
+  return async (args: A, extra?: Extra) => {
+    const token = extra?._meta?.progressToken;
+    let ticks = 0;
+    const keepAlive =
+      token !== undefined && extra
+        ? setInterval(() => {
+            ticks += 1;
+            extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: ticks, message: "Still working" } }).catch(() => undefined);
+          }, PROGRESS_INTERVAL_MS)
+        : undefined;
     try {
       const value = await fn(args);
       const failed = Boolean(value) && typeof value === "object" && (value as { ok?: unknown }).ok === false;
-      return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }], ...(failed ? { isError: true } : {}) };
+      return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(failed ? { isError: true } : {}) };
     } catch (error) {
-      const message = error instanceof UserError || error instanceof TypeError || error instanceof Error ? error.message : String(error);
-      return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
+      return { content: [{ type: "text", text: JSON.stringify(errorJson(error)) }], isError: true };
+    } finally {
+      if (keepAlive) clearInterval(keepAlive);
     }
   };
 }
 
-const dirArg = z.string().describe("Project folder (absolute path, or relative to the server's working directory).");
-const registryArg = z.enum(["npm", "pypi", "crates"]).describe("Package registry: npm, pypi (PyPI) or crates (crates.io).");
-const targetArg = z.enum(["repo", "package", "both"]).describe("What to publish: a GitHub repo, a registry package, or both.");
+const dirArg = z.string();
+const registryArg = z.enum(["npm", "pypi", "crates"]);
+const targetArg = z.enum(["repo", "package", "both"]);
+const waitNote = `Max ${MAX_WAIT_SECONDS} s per call; call again while running`;
+const privateNote = "Private repo: Ubuntu-only CI to save Actions minutes";
+const shellNote = "List of commands (PowerShell on Windows, sh elsewhere)";
+// Outward tools return a plan unless confirm is true; the server instructions say so once.
+const gateArgs = { confirm: z.boolean().optional(), allowDirty: z.boolean().optional() };
 
 const abs = (dir: string): string => resolve(dir);
+const GITHUB_REPO_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/;
 
 /** Explain common ways a login or publish job ends badly, and what to do next. */
 export function jobHint(running: boolean, exitCode: number | null, output: string): string | undefined {
@@ -67,35 +95,58 @@ export function jobHint(running: boolean, exitCode: number | null, output: strin
   return undefined;
 }
 
+/**
+ * Every tools/list result is sent to the model on each turn, so drop what carries no meaning for
+ * it: the JSON Schema dialect URL on every input schema and the default "forbidden" task setting.
+ */
+export function slimToolList(server: McpServer): void {
+  const inner = server.server;
+  const setRequestHandler = inner.setRequestHandler.bind(inner) as (schema: unknown, handler: (...args: unknown[]) => unknown) => void;
+  (inner as { setRequestHandler: unknown }).setRequestHandler = (schema: unknown, handle: (...args: unknown[]) => unknown) =>
+    setRequestHandler(
+      schema,
+      schema === ListToolsRequestSchema
+        ? async (...args: unknown[]) => {
+            const result = (await handle(...args)) as { tools: Record<string, unknown>[] };
+            for (const tool of result.tools) {
+              delete (tool.inputSchema as Record<string, unknown> | undefined)?.$schema;
+              if ((tool.execution as { taskSupport?: string } | undefined)?.taskSupport === "forbidden") delete tool.execution;
+            }
+            return result;
+          }
+        : handle,
+    );
+}
+
 /** Build the publish-pilot MCP server with all tools and the publish_project prompt. */
 export function createServer(): McpServer {
   const server = new McpServer(
     { name: "publish-pilot", version: VERSION },
     {
       instructions:
-        "publish-pilot takes a project from an empty folder to a published GitHub repo and/or npm, PyPI or crates.io package. Start with the publish_project prompt or call preflight. Long-running logins and publishes return a job id: poll it with job_status. Never enter passwords or 2FA codes for the user; leave sign-in, 2FA and Authorize/Approve/Save clicks to them.",
+        "Publishes projects to GitHub and npm, PyPI or crates.io. Start with the publish_project prompt or preflight. Gated tools (create_github_repo, tag_and_release, publish_package) only return a plan unless confirm is true: show the user the plan and call again with confirm: true only after their yes. They refuse uncommitted changes unless allowDirty. Errors are {error:{code,message}}. Logins and publishes return a job id; poll job_status. Never enter passwords or 2FA codes: the user does sign-in and Authorize/Approve/Save clicks.",
     },
   );
+
+  slimToolList(server);
 
   // ---------------------------------------------------------------- preflight
   server.registerTool(
     "preflight",
     {
-      title: "Preflight check",
-      description: "Check that git, gh and the registry CLI are installed, which accounts are logged in, and the git identity. Starts no logins. Run this first.",
+      description: "Check tools (git, gh, registry CLI), logins and git identity. Run first.",
       inputSchema: { target: targetArg, registry: registryArg.optional() },
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true },
     },
-    handler(async ({ target, registry }) => preflight(target, registry)),
+    handler(async ({ target, registry }) => compactPreflight(await preflight(target, registry))),
   );
 
   server.registerTool(
     "install_tool",
     {
-      title: "Install a missing tool",
-      description: `Install a CLI tool with winget (Windows), brew (macOS) or apt (Linux). Known tools: ${Object.keys(TOOL_CATALOG).join(", ")}. After installing on Windows you may need to restart the MCP client so PATH updates.`,
-      inputSchema: { name: z.enum(Object.keys(TOOL_CATALOG) as [string, ...string[]]).describe("Tool to install.") },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      description: "Install a tool with winget, brew or apt.",
+      inputSchema: { name: z.enum(Object.keys(TOOL_CATALOG) as [string, ...string[]]) },
+      annotations: { destructiveHint: false },
     },
     handler(async ({ name }) => {
       const before = await checkTool(name);
@@ -104,11 +155,12 @@ export function createServer(): McpServer {
       if (!cmd) throw new UserError(`No install recipe for ${name}.`);
       const result = await run(cmd.cmd, cmd.args, { timeoutMs: 900_000 });
       const after = await checkTool(name);
+      if (after.installed) return { installed: true, version: after.version };
       return {
-        installed: after.installed,
+        installed: false,
         command: result.command,
         output: (result.stdout + "\n" + result.stderr).trim().slice(-3000),
-        hint: after.installed ? undefined : "If the install succeeded but the tool is still not found, restart the MCP client (PATH is read at start-up).",
+        hint: "If the install succeeded but the tool is still not found, restart the MCP client (PATH is read at start-up).",
       };
     }),
   );
@@ -116,41 +168,42 @@ export function createServer(): McpServer {
   server.registerTool(
     "check_names",
     {
-      title: "Check package and repo names",
-      description: "Check that a package name is valid and free on the registry and that the GitHub repo name is free. When taken, returns the best free alternative (for npm, a scoped @user/name first).",
+      description: "Check a package name on its registry and a repo name on your GitHub. If taken, returns the first free alternative (npm: @user/name first).",
       inputSchema: {
         registry: registryArg.optional(),
-        packageName: z.string().optional().describe("Package name to check on the registry."),
-        repoName: z.string().optional().describe("GitHub repo name to check under your account."),
+        packageName: z.string().optional(),
+        repoName: z.string().optional(),
       },
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true },
     },
     handler(async ({ registry, packageName, repoName }) => {
-      const owner = await githubLogin();
-      const out: Record<string, unknown> = { githubUser: owner };
-      if (packageName) {
-        if (!registry) throw new UserError("Pass 'registry' together with 'packageName'.");
-        const npmUser = registry === "npm" ? (await run("npm", ["whoami"], { timeoutMs: 20_000 })).stdout.trim() || owner : owner;
-        const { chosen, checks } = await findFreeName(registry, packageName, npmUser ?? undefined);
-        out.package = { requested: packageName, chosen, checks };
-      }
-      if (repoName) {
-        if (!owner) out.repo = { requested: repoName, available: null, reason: "Log in to GitHub (login tool) to check repo names." };
-        else {
-          const candidates = [repoName, `${repoName}-kit`, `${repoName}-tool`, `${repoName}-lib`];
-          const checks = [];
-          let chosen: string | null = null;
-          for (const name of candidates) {
-            const check = await checkRepoName(owner, name);
-            checks.push(check);
-            if (check.valid && check.available) {
-              chosen = name;
-              break;
-            }
-          }
-          out.repo = { owner, requested: repoName, chosen, url: chosen ? `https://github.com/${owner}/${chosen}` : null, checks };
-        }
-      }
+      if (packageName && !registry) throw new UserError("Pass 'registry' together with 'packageName'.");
+      // Everything runs at once. One GraphQL call answers both the login and every repo name.
+      const repoCandidates = repoName ? [repoName, `${repoName}-kit`, `${repoName}-tool`, `${repoName}-lib`] : [];
+      const repos = repoName ? checkOwnRepoNames(repoCandidates) : Promise.resolve(null);
+      const ownerPromise = repos.then((r) => r?.owner ?? githubLogin());
+      const npmUser = packageName && registry === "npm" ? npmAuth().then((a) => a.account) : undefined;
+      const checkRepo = async (): Promise<unknown> => {
+        if (!repoName) return undefined;
+        const fast = await repos;
+        const owner = await ownerPromise;
+        if (!owner) return { requested: repoName, available: null, reason: "Log in to GitHub (login tool) to check repo names." };
+        const freeAt = fast?.checks.findIndex((c) => c.valid && c.available === true) ?? -1;
+        const { chosen, checks } = fast
+          ? { chosen: freeAt === -1 ? null : repoCandidates[freeAt]!, checks: freeAt === -1 ? fast.checks : fast.checks.slice(0, freeAt + 1) }
+          : await firstFree(repoName, repoCandidates.slice(1), (name) => checkRepoName(owner, name));
+        return { requested: repoName, chosen, url: chosen ? `https://github.com/${owner}/${chosen}` : null, ...summarizeChecks(checks) };
+      };
+      const checkPackage = async (): Promise<unknown> => {
+        if (!packageName || !registry) return undefined;
+        const user = Promise.all([npmUser, ownerPromise]).then(([u, o]) => u ?? o ?? undefined);
+        const { chosen, checks } = await findFreeName(registry, packageName, user);
+        return { requested: packageName, chosen, ...summarizeChecks(checks) };
+      };
+      const [githubUser, pkg, repo] = await Promise.all([ownerPromise, checkPackage(), checkRepo()]);
+      const out: Record<string, unknown> = { githubUser };
+      if (pkg) out.package = pkg;
+      if (repo) out.repo = repo;
       return out;
     }),
   );
@@ -159,14 +212,13 @@ export function createServer(): McpServer {
   server.registerTool(
     "login",
     {
-      title: "Start a browser login",
       description:
-        "Start the browser-based login for github (gh auth login --web), npm (npm login --auth-type=web), pypi or crates. Returns at once with a job id, the one-time code and the URL; the user signs in, does 2FA and clicks Authorize. Poll job_status every 1–2 minutes until running is false.",
+        "Start a browser login. Returns a job with the URL and code; the user signs in and approves. Poll job_status until running is false.",
       inputSchema: {
-        service: z.enum(["github", "npm", "pypi", "crates"]).describe("Which account to log in to."),
-        openBrowser: z.boolean().default(true).describe("Open the login page in the default browser."),
+        service: z.enum(["github", "npm", "pypi", "crates"]),
+        openBrowser: z.boolean().default(true),
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
     handler(async ({ service, openBrowser }) => startLogin(service, openBrowser)),
   );
@@ -174,23 +226,22 @@ export function createServer(): McpServer {
   server.registerTool(
     "job_status",
     {
-      title: "Check a background job",
-      description: "Get the status and recent output of a login or publish job. Optionally wait up to waitSeconds for it to finish, or send Enter to it. Without an id, lists all jobs.",
+      description: "Status and output of a login/publish job; without id, lists jobs.",
       inputSchema: {
-        id: z.string().optional().describe("Job id from login, publish_package or setup_trusted_publishing."),
-        waitSeconds: z.number().int().min(0).max(600).default(0).describe("Wait up to this long for the job to finish (keep under your client's tool timeout)."),
-        sendEnter: z.boolean().default(false).describe("Send Enter to the job (for 'Press ENTER' prompts)."),
-        stop: z.boolean().default(false).describe("Stop the job (e.g. to restart a publish whose link expired)."),
+        id: z.string().optional(),
+        waitSeconds: z.number().int().min(0).max(600).default(0).describe(waitNote),
+        sendEnter: z.boolean().default(false).describe("Answer a 'Press ENTER' prompt"),
+        stop: z.boolean().default(false),
       },
       annotations: { openWorldHint: false },
     },
     handler(async ({ id, waitSeconds, sendEnter, stop }) => {
-      if (!id) return listJobs().map((j) => describeJob(j, 500));
+      if (!id) return listJobs().map((j) => describeJob(j, 300));
       const job = getJob(id);
-      if (!job) throw new UserError(`No job with id ${id}. Call job_status without an id to list jobs.`);
+      if (!job) throw new UserError(`No job with id ${id}. Call job_status without an id to list jobs.`, "E_NOT_FOUND");
       if (stop) stopJob(job);
       if (sendEnter) writeToJob(job, "\n");
-      await waitForJob(job, waitSeconds * 1000);
+      await waitForJob(job, Math.min(waitSeconds, MAX_WAIT_SECONDS) * 1000);
       const info = describeJob(job);
       const hint = jobHint(job.running, job.exitCode, job.output);
       if (hint) info.hint = hint;
@@ -202,22 +253,24 @@ export function createServer(): McpServer {
   server.registerTool(
     "scaffold_project",
     {
-      title: "Scaffold a project",
       description:
-        "Create a standard project: source, tests, README, LICENSE, CHANGELOG, .gitignore, .gitattributes and a manifest (version 0.1.0, author from git config, repo URL, publishConfig for scoped npm). Adds CI and release workflows when repoUrl is set. Never overwrites existing files.",
+        "Create a project: source, test, README, LICENSE, CHANGELOG, .gitignore, manifest (0.1.0). With repoUrl, also CI and release workflows. Never overwrites files.",
       inputSchema: {
         dir: dirArg,
-        name: z.string().describe("Package name."),
-        description: z.string().describe("One-line description."),
+        name: z.string(),
+        description: z.string(),
         registry: registryArg,
-        license: z.string().default("MIT").describe("SPDX license id."),
-        repoUrl: z.string().regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/).optional().describe("https://github.com/owner/repo"),
-        cli: z.boolean().default(false).describe("Add a command-line entry point with --help and --version (npm, pypi)."),
-        workflows: z.enum(["none", "ci", "ci+release", "ci+repo-release"]).optional().describe("Default: ci+release when repoUrl is set."),
+        license: z.string().default("MIT"),
+        repoUrl: z.string().optional().describe("https://github.com/owner/repo"),
+        cli: z.boolean().default(false).describe("Add a CLI entry point"),
+        workflows: z.enum(["none", "ci", "ci+release", "ci+repo-release"]).optional().describe("Default follows target"),
+        target: targetArg.optional().describe("Default both with repoUrl, else package. repo: never published to a registry"),
+        private: z.boolean().default(false).describe(privateNote),
       },
       annotations: { destructiveHint: false },
     },
     handler(async (args) => {
+      if (args.repoUrl && !GITHUB_REPO_URL.test(args.repoUrl)) throw new UserError("repoUrl must look like https://github.com/owner/repo.");
       const [name, email] = await Promise.all([run("git", ["config", "user.name"]), run("git", ["config", "user.email"])]);
       const author = name.stdout ? `${name.stdout}${email.stdout ? ` <${email.stdout}>` : ""}` : undefined;
       const result = await scaffoldProject({ ...args, dir: abs(args.dir), author });
@@ -228,21 +281,21 @@ export function createServer(): McpServer {
   server.registerTool(
     "add_workflows",
     {
-      title: "Add GitHub workflows",
       description:
-        "Write .github/workflows/ci.yml (install, lint, build, test on push and PR) and optionally release.yml (on v* tags: test, build, publish with trusted publishing via OIDC — skipped if the version exists — then a GitHub release from the CHANGELOG). Existing files are kept unless overwrite is true.",
+        "Write ci.yml and release.yml (on v* tags: test, publish via OIDC unless the version exists, GitHub release from CHANGELOG). Keeps existing files unless overwrite.",
       inputSchema: {
         dir: dirArg,
-        registry: registryArg.optional().describe("Omit for a repo-only project."),
-        release: z.enum(["none", "registry", "github-only"]).default("registry").describe("registry: publish + GitHub release; github-only: just a GitHub release."),
+        registry: registryArg.optional().describe("Omit for repo-only"),
+        release: z.enum(["none", "registry", "github-only"]).default("registry"),
+        private: z.boolean().default(false).describe(privateNote),
         overwrite: z.boolean().default(false),
       },
       annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, registry, release, overwrite }) => {
+    handler(async ({ dir, registry, release, private: isPrivate, overwrite }) => {
       const base = join(abs(dir), ".github", "workflows");
       const files: Record<string, string> = {};
-      if (registry) files[CI_WORKFLOW_FILE] = ciWorkflow(registry);
+      if (registry) files[CI_WORKFLOW_FILE] = ciWorkflow(registry, { lean: isPrivate });
       if (release === "registry") {
         if (!registry) throw new UserError("release 'registry' needs a registry. Use release 'github-only' for a repo-only project.");
         files[RELEASE_WORKFLOW_FILE] = releaseWorkflow(registry);
@@ -267,8 +320,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "run_checks",
     {
-      title: "Install, lint, build and test",
-      description: "Run the project's install, lint, typecheck, build and test steps (npm scripts, a Python .venv with pytest + build, or cargo clippy/build/test). Stops at the first failure and returns its output.",
+      description: "Secret scan, install, lint, typecheck, build, test (npm scripts, .venv + pytest, or cargo). Stops at the first failure.",
       inputSchema: { dir: dirArg },
       annotations: { destructiveHint: false },
     },
@@ -276,26 +328,11 @@ export function createServer(): McpServer {
   );
 
   server.registerTool(
-    "scan_secrets",
-    {
-      title: "Scan for secrets",
-      description: "Look for .env files, private keys and tokens in everything that would be committed. Reports file and line, never the secret itself.",
-      inputSchema: { dir: dirArg },
-      annotations: { readOnlyHint: true },
-    },
-    handler(async ({ dir }) => {
-      const findings = await scanProject(abs(dir));
-      return { clean: findings.length === 0, findings };
-    }),
-  );
-
-  server.registerTool(
     "inspect_package",
     {
-      title: "Publish dry run",
-      description: "Run the registry dry run (npm pack/publish --dry-run, twine check, cargo publish --dry-run), list the files that would be published, and flag junk or secrets.",
+      description: "Publish dry run: files that would ship, junk/secret warnings, registry check.",
       inputSchema: { dir: dirArg },
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true },
     },
     handler(async ({ dir }) => inspectPackage(abs(dir))),
   );
@@ -304,8 +341,7 @@ export function createServer(): McpServer {
   server.registerTool(
     "git_commit",
     {
-      title: "Commit",
-      description: "git init (branch main) if needed, refuse when secrets or .env files would be committed, then stage everything and commit.",
+      description: "Stage all and commit (git init -b main if needed). Refuses if secrets would be committed.",
       inputSchema: { dir: dirArg, message: z.string().describe("Commit message.") },
       annotations: { destructiveHint: false },
     },
@@ -315,49 +351,48 @@ export function createServer(): McpServer {
   server.registerTool(
     "create_github_repo",
     {
-      title: "Create the GitHub repo and push",
-      description: "gh repo create <name> --public|--private --source=. --push. Needs a commit and a GitHub login. If the repo already exists and is this folder's origin, just pushes; if it exists, is empty and the folder has no origin (an earlier create was interrupted), connects and pushes.",
+      description: "Gated. Create the GitHub repo from the folder and push (only push if it is already origin).",
       inputSchema: {
         dir: dirArg,
-        name: z.string().describe("Repo name (without owner)."),
+        name: z.string(),
         visibility: z.enum(["public", "private"]).default("public"),
         description: z.string().optional(),
+        ...gateArgs,
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, name, visibility, description }) => createGithubRepo(abs(dir), name, visibility, description)),
+    handler(async ({ dir, name, visibility, description, confirm, allowDirty }) => createGithubRepo(abs(dir), name, visibility, description, { confirm, allowDirty })),
   );
 
   server.registerTool(
     "publish_package",
     {
-      title: "Publish the package",
       description:
-        "Publish from the terminal (npm publish [--access public], twine upload, cargo publish). Uploads only the current version's files. Skips when the version already exists, and for 24 hours after the registry rate-limited publishing (429; retries can extend the block). Returns a job; npm approval runs in a real terminal. If an approval link expires, call again.",
+        "Gated. Publish; returns a job (npm approval opens in a terminal). Skips existing versions; refuses for 24 h after a 429.",
       inputSchema: {
         dir: dirArg,
-        dryRun: z.boolean().default(false).describe("Check without uploading: npm publish --dry-run, twine check, cargo publish --dry-run."),
-        openBrowser: z.boolean().default(true).describe("Open approval pages in the default browser."),
-        force: z.boolean().default(false).describe("Publish even within 24 hours of a rate limit (429). Only when the user confirms the block was lifted."),
+        dryRun: z.boolean().default(false),
+        openBrowser: z.boolean().default(true),
+        force: z.boolean().default(false).describe("Skip the 429 wait; only if the user says it was lifted"),
+        ...gateArgs,
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, dryRun, openBrowser, force }) => publishPackage(abs(dir), { dryRun, openBrowser, force })),
+    handler(async ({ dir, dryRun, openBrowser, force, confirm, allowDirty }) => publishPackage(abs(dir), { dryRun, openBrowser, force, confirm, allowDirty })),
   );
 
   server.registerTool(
     "setup_trusted_publishing",
     {
-      title: "Set up trusted publishing",
       description:
-        "Connect the package to the GitHub release workflow (OIDC, no stored tokens). npm: runs `npm trust github` (the user approves with 2FA) and returns the settings page as fallback. PyPI/crates.io: opens the settings page and returns the exact values to fill in. The user clicks Save.",
+        "Link the package to release.yml for OIDC publishing. npm: npm trust (package must exist; user approves 2FA). PyPI/crates: opens the settings page with the values; user clicks Save.",
       inputSchema: {
         dir: dirArg,
-        repo: z.string().describe("owner/name of the GitHub repo."),
+        repo: z.string().describe("owner/name"),
         workflowFile: z.string().default(RELEASE_WORKFLOW_FILE),
         openBrowser: z.boolean().default(true),
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
     handler(async ({ dir, repo, workflowFile, openBrowser }) => setupTrustedPublishing(abs(dir), repo, workflowFile, openBrowser)),
   );
@@ -365,43 +400,44 @@ export function createServer(): McpServer {
   server.registerTool(
     "tag_and_release",
     {
-      title: "Tag, push and release",
-      description: "Create tag v<version> from the manifest, push the branch and tag, and optionally create the GitHub release with notes from CHANGELOG.md. Never moves or deletes tags.",
+      description:
+        "Gated. Tag v<version>, push branch and tag atomically, create the GitHub release from CHANGELOG unless release.yml does. Never moves tags.",
       inputSchema: {
         dir: dirArg,
-        version: z.string().optional().describe("Must match the manifest; defaults to it."),
-        createRelease: z.boolean().default(false).describe("Create the GitHub release here (repo-only projects). For 'both', release.yml creates it."),
+        version: z.string().optional(),
+        createRelease: z.boolean().optional(),
+        ...gateArgs,
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
-    handler(async ({ dir, version, createRelease }) => tagAndRelease(abs(dir), { version, createRelease })),
+    handler(async ({ dir, version, createRelease, confirm, allowDirty }) => tagAndRelease(abs(dir), { version, createRelease, confirm, allowDirty })),
   );
 
   server.registerTool(
     "watch_workflow",
     {
-      title: "Watch a workflow run",
-      description: "Wait for the latest run of a workflow (default release.yml) and report its result, with the failing log on failure.",
+      description:
+        "Result of the workflow run for HEAD (default release.yml), with failed logs.",
       inputSchema: {
         dir: dirArg,
         workflow: z.string().default(RELEASE_WORKFLOW_FILE),
-        ref: z.string().optional().describe("Only runs for this tag/branch, e.g. v0.1.1."),
-        waitSeconds: z.number().int().min(0).max(600).default(50),
+        ref: z.string().optional().describe("Tag or branch"),
+        waitSeconds: z.number().int().min(0).max(600).default(MAX_WAIT_SECONDS).describe(waitNote),
       },
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: true },
     },
-    handler(async ({ dir, workflow, ref, waitSeconds }) => watchWorkflow(abs(dir), workflow, waitSeconds, ref)),
+    handler(async ({ dir, workflow, ref, waitSeconds }) => watchWorkflow(abs(dir), workflow, Math.min(waitSeconds, MAX_WAIT_SECONDS), ref)),
   );
 
   server.registerTool(
     "bump_version",
     {
-      title: "Bump the version",
-      description: "Bump the manifest version (patch/minor/major) and add a CHANGELOG entry. Does not commit.",
+      description:
+        "Bump the version and add notes to CHANGELOG (no notes: Unreleased becomes the version). Does not commit.",
       inputSchema: {
         dir: dirArg,
         level: z.enum(["patch", "minor", "major"]).default("patch"),
-        notes: z.string().default("").describe("Markdown for the CHANGELOG entry, e.g. '### Fixed\\n\\n- Release workflow.'"),
+        notes: z.string().default("").describe("Markdown"),
       },
       annotations: { destructiveHint: false },
     },
@@ -411,16 +447,16 @@ export function createServer(): McpServer {
   server.registerTool(
     "verify_install",
     {
-      title: "Verify like a new user",
-      description: "In a brand-new temp folder, install the published package from the real registry (or git clone the repo) and run a command, such as the README quick start. Installed executables are on PATH.",
+      description:
+        "In a fresh temp folder, install the published package (or clone repoUrl) and run commands in order, stopping at the first failure. Its executables are on PATH.",
       inputSchema: {
         registry: registryArg.optional(),
         name: z.string().optional(),
         version: z.string().optional(),
-        repoUrl: z.string().optional().describe("https://github.com/owner/repo — clone instead of installing."),
-        command: z.string().describe("Command to run in the folder (PowerShell on Windows, sh elsewhere)."),
+        repoUrl: z.string().optional(),
+        command: z.union([z.string(), z.array(z.string()).min(1)]).describe(shellNote),
       },
-      annotations: { destructiveHint: false, openWorldHint: true },
+      annotations: { destructiveHint: false },
     },
     handler(async (args) => verifyInstall(args)),
   );
@@ -429,48 +465,35 @@ export function createServer(): McpServer {
   server.registerTool(
     "notify",
     {
-      title: "Desktop notification",
-      description: "Show a desktop notification, e.g. 'Ready for your approval'.",
-      inputSchema: { title: z.string().default("publish-pilot"), message: z.string() },
+      description: "Desktop notification, e.g. 'Ready for your approval'. url opens a github.com, npmjs.com, pypi.org or crates.io page.",
+      inputSchema: { message: z.string(), title: z.string().default("publish-pilot"), url: z.string().optional() },
       annotations: { destructiveHint: false },
     },
-    handler(async ({ title, message }) => ({ shown: await notify(title, message) })),
-  );
-
-  server.registerTool(
-    "open_url",
-    {
-      title: "Open a page in the browser",
-      description: "Open an https page on github.com, npmjs.com, pypi.org or crates.io in the default browser. Other hosts are refused.",
-      inputSchema: { url: z.string() },
-      annotations: { destructiveHint: false, openWorldHint: true },
-    },
-    handler(async ({ url }) => openUrl(url)),
+    handler(async ({ title, message, url }) => {
+      const [shown, page] = await Promise.all([notify(title, message), url ? openUrl(url) : undefined]);
+      return page ? { shown, ...page } : { shown };
+    }),
   );
 
   server.registerTool(
     "run_command",
     {
-      title: "Run a shell command",
-      description: "Run a command line (PowerShell on Windows, sh elsewhere) and return its output, redacted of tokens. Destructive commands (force-push, deleting tags/repos/releases, unpublish, recursive delete) are refused.",
+      description: "Run a shell command (PowerShell on Windows, sh elsewhere). Destructive ones (force-push, deleting tags/repos/releases, unpublish, rm -r) are refused.",
       inputSchema: {
         command: z.string(),
         cwd: z.string().optional(),
         timeoutSeconds: z.number().int().min(1).max(1800).default(300),
       },
-      annotations: { destructiveHint: true, openWorldHint: true },
+      annotations: { destructiveHint: true },
     },
     handler(async ({ command, cwd, timeoutSeconds }) => {
       const refused = checkCommand(command);
       if (refused) throw new UserError(refused);
       const result = await runShell(command, { cwd: cwd ? abs(cwd) : undefined, timeoutMs: timeoutSeconds * 1000 });
-      return {
-        exitCode: result.exitCode,
-        ok: result.ok,
-        timedOut: result.timedOut,
-        stdout: result.stdout.slice(-20_000),
-        stderr: result.stderr.slice(-10_000),
-      };
+      const out: Record<string, unknown> = { exitCode: result.exitCode, stdout: result.stdout.slice(-20_000) };
+      if (result.stderr) out.stderr = result.stderr.slice(-10_000);
+      if (result.timedOut) out.timedOut = true;
+      return out;
     }),
   );
 
@@ -478,7 +501,6 @@ export function createServer(): McpServer {
   server.registerPrompt(
     "publish_project",
     {
-      title: "Publish a project end to end",
       description: "Step-by-step plan to take a project from nothing to a published GitHub repo and/or package using these tools.",
       argsSchema: {
         target: z.string().optional().describe("repo, package or both"),

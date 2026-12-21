@@ -1,6 +1,6 @@
 {
   "name": "publish-pilot-mcp",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "MCP server that lets Claude take a project from nothing to a published GitHub repo and npm/PyPI/crates.io package: preflight, login, scaffold, checks, publish, release.",
   "license": "MIT",
   "author": "acus9345 <acus9345@gmail.com>",
@@ -57,15 +57,15 @@
     "access": "public"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^22.20.5",
+    "@types/node": "^26.6.5",
     "eslint": "^10.13.0",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.71.2",
+    "typescript-eslint": "^8.72.1",
     "vitest": "^5.0.5"
   }
 }
