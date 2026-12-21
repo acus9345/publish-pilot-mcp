@@ -11,7 +11,7 @@ import { guard, logAction, planResult, type GateOptions } from "./gate.js";
 import { checkRepoName, githubLogin } from "./names.js";
 import { authFor, type AuthInfo, type Registry } from "./preflight.js";
 import { scanFiles, scanProject, type SecretFinding } from "./secrets.js";
-import { EXAMPLE_MARKER } from "./scaffold.js";
+import { EXAMPLE_LINE, EXAMPLE_MARKER } from "./scaffold.js";
 import { RELEASE_WORKFLOW_FILE } from "./workflows.js";
 
 export { UserError };
@@ -273,7 +273,7 @@ export async function inspectPackage(dir: string): Promise<Record<string, unknow
   const junk = [...new Set([...files, ...sourceFiles])].filter((f) => JUNK.test(f.replace(/\\/g, "/")));
   const shipped = [...new Set(sourceFiles)].filter((f) => existsSync(join(dir, f)));
   const secrets: SecretFinding[] = await scanFiles(dir, shipped);
-  const examples = await filesContaining(dir, shipped, EXAMPLE_MARKER);
+  const examples = await filesContaining(dir, shipped, EXAMPLE_LINE);
   const problems = [
     ...examples.map((f) => `${f} still has scaffold_project's example code (greet). Replace it with the real code and remove the "${EXAMPLE_MARKER}" line.`),
     ...junk.map((f) => `Junk file would be published: ${f}. Exclude it ("files" in package.json, .npmignore, or the manifest's include/exclude).`),
@@ -592,6 +592,12 @@ export async function recordRateLimit(key: string, when = new Date(), file = RAT
   await writeFile(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
+/** Once a publish job ends, record a rate limit (npm, twine or cargo) if it failed with one, so the next call waits. */
+export async function recordRateLimitOnFailure(job: Job, key: string, file = RATE_LIMIT_FILE): Promise<void> {
+  await waitForJob(job, RATE_LIMIT_COOLDOWN_MS);
+  if (job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(key, new Date(), file);
+}
+
 const NEVER_RETRY_429 = "Never retry after a 429 / rate-limit error: each failed attempt can extend the block, and publish_package will wait 24 hours.";
 
 /**
@@ -634,8 +640,7 @@ export async function publishPackage(
   // Log the real publish once it ends, and remember a rate limit (npm, twine or cargo) so the next call waits.
   const watch = (job: Job): void => {
     if (opts.dryRun) return;
-    void waitForJob(job, RATE_LIMIT_COOLDOWN_MS).then(async () => {
-      if (job.exitCode !== 0 && RATE_LIMITED.test(job.output)) await recordRateLimit(limitKey, new Date(), opts.rateLimitFile);
+    void recordRateLimitOnFailure(job, limitKey, opts.rateLimitFile).then(async () => {
       await logAction("publish_package", { dir, package: manifest.name, version: manifest.version, force: opts.force }, { ok: job.exitCode === 0, exitCode: job.exitCode });
     });
   };

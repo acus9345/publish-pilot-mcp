@@ -2,7 +2,7 @@ import { utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { startJob, waitForJob } from "../src/exec.js";
-import { RATE_LIMITED, UserError, lastRateLimit, npmLogErrors, publishPackage, recordRateLimit } from "../src/ops.js";
+import { RATE_LIMITED, UserError, lastRateLimit, npmLogErrors, publishPackage, recordRateLimit, recordRateLimitOnFailure } from "../src/ops.js";
 import { tempDir } from "./helpers.js";
 
 const LOG = [
@@ -79,6 +79,16 @@ describe("rate-limit guard", () => {
   it("does not mistake other failures for a rate limit", () => {
     expect(RATE_LIMITED.test("ERROR    HTTPError: 400 Bad Request\nFile already exists ('x-0.1.0.tar.gz', with blake2_256 hash '4290aa')")).toBe(false);
     expect(RATE_LIMITED.test("Packaged 429 files, 3.6KiB")).toBe(false);
+  });
+
+  it("records a rate limit when a publish job fails with one, and not otherwise", async () => {
+    const file = join(await tempDir(), "limits.json");
+    const fail = startJob(process.execPath, ["-e", "console.error('HTTPError: 429 Too Many Requests'); process.exit(1)"], { label: "t" });
+    await recordRateLimitOnFailure(fail, "pypi:a", file);
+    expect(await lastRateLimit("pypi:a", file)).not.toBeNull();
+    const ok = startJob(process.execPath, ["-e", "console.log('rate limit docs')"], { label: "t" });
+    await recordRateLimitOnFailure(ok, "pypi:b", file);
+    expect(await lastRateLimit("pypi:b", file)).toBeNull();
   });
 });
 

@@ -1,7 +1,7 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { EXAMPLE_MARKER } from "../src/scaffold.js";
+import { EXAMPLE_LINE } from "../src/scaffold.js";
 import { tempDir } from "./helpers.js";
 import { currentDistFiles, existingRepoAction, extractJson, inspectPackage, npmPackageState, parsePackJson, pickRun, prependPath } from "../src/ops.js";
 
@@ -108,11 +108,13 @@ describe("inspectPackage", () => {
   it("flags scaffold example code that would be published", async () => {
     const dir = await tempDir();
     await writeFile(join(dir, "package.json"), JSON.stringify({ name: `pp-example-${Date.now()}`, version: "0.1.0", files: ["index.js"] }));
-    await writeFile(join(dir, "index.js"), `// ${EXAMPLE_MARKER}: replace me\nexport const greet = () => "hi";\n`);
+    await writeFile(join(dir, "index.js"), `// ${EXAMPLE_LINE} with the package's real code (and this line) before publishing.\nexport const greet = () => "hi";\n`);
     const flagged = await inspectPackage(dir);
     expect(flagged.ok).toBe(false);
     expect((flagged.problems as string[]).join("\n")).toMatch(/index\.js still has scaffold_project's example code/);
-    await writeFile(join(dir, "index.js"), "export const parse = () => [];\n");
+    // publish-pilot's own code holds the marker (scaffold.ts writes it, ops.ts looks for it): that isn't example code.
+    const own = await Promise.all(["scaffold.ts", "ops.ts"].map((f) => readFile(join(import.meta.dirname, "..", "src", f), "utf8")));
+    await writeFile(join(dir, "index.js"), own.join("\n"));
     const clean = await inspectPackage(dir);
     expect(clean.problems).toEqual([]);
   }, 60_000);

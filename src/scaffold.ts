@@ -38,6 +38,12 @@ export interface ScaffoldResult {
 /** Marks scaffold_project's example code; inspect_package refuses to call a package ready while it ships. */
 export const EXAMPLE_MARKER = "publish-pilot:example-code";
 
+/**
+ * The start of the comment above that example code. inspect_package looks for this whole phrase,
+ * not the bare marker, so publish-pilot's own build (which holds the marker as a constant) passes.
+ */
+export const EXAMPLE_LINE: string = `${EXAMPLE_MARKER}: replace greet()`;
+
 const MIT = `MIT License
 
 Copyright (c) [year] [fullname]
@@ -210,7 +216,7 @@ function npmFiles(o: ScaffoldOptions, author: { name: string; email?: string }):
       null,
       2,
     )}\n`,
-    "src/index.ts": `// ${EXAMPLE_MARKER}: replace greet() with the package's real code (and this line) before publishing.
+    "src/index.ts": `// ${EXAMPLE_LINE} with the package's real code (and this line) before publishing.
 
 /**
  * Return a friendly greeting.
@@ -295,7 +301,7 @@ packages = ["src/${mod}"]
 `,
     [`src/${mod}/__init__.py`]: `"""${o.description}"""
 
-# ${EXAMPLE_MARKER}: replace greet() with the package's real code (and this line) before publishing.
+# ${EXAMPLE_LINE} with the package's real code (and this line) before publishing.
 
 __all__ = ["greet", "__version__"]
 __version__ = "0.1.0"
@@ -369,7 +375,7 @@ name = "${mod}"
 `,
     "src/lib.rs": `//! ${o.description}
 
-// ${EXAMPLE_MARKER}: replace greet() with the crate's real code (and this line) before publishing.
+// ${EXAMPLE_LINE} with the crate's real code (and this line) before publishing.
 
 /// Return a friendly greeting.
 ///
