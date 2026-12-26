@@ -46,8 +46,9 @@ async function walk(root: string, dir: string, out: string[]): Promise<void> {
 
 /** Files that would be committed: git's view when this is a repo, otherwise a filtered walk. */
 export async function candidateFiles(root: string): Promise<string[]> {
-  const git = await run("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd: root, timeoutMs: 30_000 });
-  if (git.ok) return git.stdout.split(/\r?\n/).filter(Boolean);
+  // -z: without it git writes names like "clé.pem" as quoted escapes. The whole list is needed, however long.
+  const git = await run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, timeoutMs: 30_000, maxOutput: Infinity });
+  if (git.ok) return git.stdout.split("\0").filter(Boolean);
   const out: string[] = [];
   await walk(root, root, out);
   return out;

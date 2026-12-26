@@ -3,6 +3,14 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The secret scan before a publish or push checks every file git would commit. It skipped files with non-ASCII names, and in projects with thousands of files the first ones, such as `.env`.
+- `bump_version` no longer writes the new version into a dependency when `[package]` or `[project]` has none of its own (`version.workspace = true`, dynamic versions). It stops with an error. Versions in single quotes are read too.
+- `run_command` also refuses `git push origin +main`, `git push -uf`, `git push -d`, `git push --mirror`, git commands with options before the subcommand (`git -C dir push --force`) and `rm -r -f /`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Fixed

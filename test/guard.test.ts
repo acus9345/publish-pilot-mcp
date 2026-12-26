@@ -15,16 +15,33 @@ describe("checkCommand", () => {
     "cargo yank --version 0.1.0",
     "rm -rf /",
     "Remove-Item -Recurse -Force C:\\stuff",
+    "git push origin +main",
+    'git push origin "+main:main"',
+    "git push -uf origin main",
+    "git push -d origin v0.1.0",
+    "git push --mirror",
+    "git -C repo push --force",
+    'git -c user.name="A B" push -f',
+    "git -C repo tag -d v0.1.0",
+    "git --no-pager branch -D old",
+    "rm -r -f /",
+    "rm --recursive --force ~",
   ])("refuses %s", (command) => {
     expect(checkCommand(command)).toMatch(/Refused/);
   });
 
-  it.each(["git push origin main", "git push origin v0.1.0", "npm publish --access public", "gh repo create x --public --source . --push", "npm test", ""])(
+  it.each(["git push origin main", "git push origin v0.1.0", "npm publish --access public", "gh repo create x --public --source . --push", "npm test", "", "git push -u origin feature/x+y", "git push && node --test -d", "git -C repo status", "git branch -d merged", "rm -r dist"])(
     "allows %s",
     (command) => {
       expect(checkCommand(command)).toBeNull();
     },
   );
+});
+
+it("checkCommand answers at once on repeated options", () => {
+  const start = performance.now();
+  checkCommand(`git ${"-c ".repeat(200)}`);
+  expect(performance.now() - start).toBeLessThan(500);
 });
 
 describe("isAllowedUrl", () => {

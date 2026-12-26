@@ -64,6 +64,17 @@ export function detectManifest(dir: string): { kind: ManifestKind; file: string 
   return null;
 }
 
+/** Offsets of the body of a top-level TOML table such as `[package]`: from after its header to the next header. */
+function tomlSection(text: string, section: string): { start: number; end: number } | null {
+  const header = new RegExp(`^[ \\t]*\\[${section}\\][^\\n]*(?:\\n|$)`, "m").exec(text);
+  if (!header) return null;
+  const start = header.index + header[0].length;
+  const next = /^[ \t]*\[/m.exec(text.slice(start));
+  return { start, end: next ? start + next.index : text.length };
+}
+
+const TOML_VERSION = /^([ \t]*version[ \t]*=[ \t]*)(["'])([^"'\n]+)\2/m;
+
 /** Read name and version from the manifest in `dir`. */
 export async function readManifest(dir: string): Promise<{ kind: ManifestKind; name: string; version: string } | null> {
   const manifest = detectManifest(dir);
@@ -74,9 +85,10 @@ export async function readManifest(dir: string): Promise<{ kind: ManifestKind; n
     return { kind: "npm", name: pkg.name ?? "", version: pkg.version ?? "0.0.0" };
   }
   const section = manifest.kind === "pypi" ? "project" : "package";
-  const block = new RegExp(`\\[${section}\\]([\\s\\S]*?)(?:\\n\\[|$)`).exec(text)?.[1] ?? "";
-  const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? "";
-  const version = /^\s*version\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? "0.0.0";
+  const range = tomlSection(text, section);
+  const block = range ? text.slice(range.start, range.end) : "";
+  const name = /^\s*name\s*=\s*(["'])([^"'\n]+)\1/m.exec(block)?.[2] ?? "";
+  const version = TOML_VERSION.exec(block)?.[3] ?? "0.0.0";
   return { kind: manifest.kind, name, version };
 }
 
@@ -99,8 +111,15 @@ export async function writeManifestVersion(dir: string, version: string): Promis
   }
   const text = await readFile(manifest.file, "utf8");
   const section = manifest.kind === "pypi" ? "project" : "package";
-  const updated = text.replace(new RegExp(`(\\[${section}\\][\\s\\S]*?\\n\\s*version\\s*=\\s*")[^"]+(")`), `$1${version}$2`);
-  await writeFile(manifest.file, updated);
-  changed.push(manifest.kind === "pypi" ? "pyproject.toml" : "Cargo.toml");
+  const file = manifest.kind === "pypi" ? "pyproject.toml" : "Cargo.toml";
+  const range = tomlSection(text, section);
+  const block = range ? text.slice(range.start, range.end) : "";
+  // Never look past the section: the next `version =` can belong to a dependency.
+  if (!range || !TOML_VERSION.test(block)) {
+    throw new Error(`${file} has no version in [${section}] (it may come from the workspace or be dynamic). Set the new version where it is defined.`);
+  }
+  const updated = block.replace(TOML_VERSION, (_match, before: string, quote: string) => `${before}${quote}${version}${quote}`);
+  await writeFile(manifest.file, text.slice(0, range.start) + updated + text.slice(range.end));
+  changed.push(file);
   return changed;
 }

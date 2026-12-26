@@ -23,6 +23,8 @@ export interface RunOptions {
   timeoutMs?: number;
   input?: string;
   env?: NodeJS.ProcessEnv;
+  /** Keep this many bytes of output (the last ones). Default 200,000. */
+  maxOutput?: number;
 }
 
 const MAX_OUTPUT = 200_000;
@@ -129,6 +131,7 @@ export function run(cmd: string, args: readonly string[] = [], opts: RunOptions 
   return new Promise((resolve) => {
     // Raw chunks in arrival order, decoded once at the end so multi-byte characters split across chunks survive.
     const chunks: { err: boolean; data: Buffer }[] = [];
+    const maxOutput = opts.maxOutput ?? MAX_OUTPUT;
     let bytes = 0;
     let timedOut = false;
     let settled = false;
@@ -136,7 +139,7 @@ export function run(cmd: string, args: readonly string[] = [], opts: RunOptions 
     const collect = (err: boolean, data: Buffer): void => {
       chunks.push({ err, data });
       bytes += data.length;
-      while (bytes > MAX_OUTPUT && chunks.length > 1) bytes -= chunks.shift()!.data.length;
+      while (bytes > maxOutput && chunks.length > 1) bytes -= chunks.shift()!.data.length;
     };
     const text = (pick: (c: { err: boolean }) => boolean): string =>
       cleanOutput(redact(decodeOutput(Buffer.concat(chunks.filter(pick).map((c) => c.data))))).trim();

@@ -99,6 +99,22 @@ describe("manifests", () => {
     expect(await readManifest(dir)).toEqual({ kind: "crates", name: "krate", version: "1.0.0" });
   });
 
+  it("refuses a manifest without its own version instead of changing a dependency's", async () => {
+    const dir = await tempDir();
+    const cargo = '[package]\nname = "krate"\nversion.workspace = true\n\n[dependencies.serde]\nversion = "1.0.200"\n';
+    await writeFile(join(dir, "Cargo.toml"), cargo);
+    await expect(writeManifestVersion(dir, "0.0.1")).rejects.toThrow(/no version in \[package\]/);
+    expect(await readFile(join(dir, "Cargo.toml"), "utf8")).toBe(cargo);
+  });
+
+  it("reads and writes TOML versions in single quotes", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "pyproject.toml"), "[project]\nname = 'pkg'\nversion = '1.4.0' # keep\n");
+    expect(await readManifest(dir)).toEqual({ kind: "pypi", name: "pkg", version: "1.4.0" });
+    await writeManifestVersion(dir, "1.4.1");
+    expect(await readFile(join(dir, "pyproject.toml"), "utf8")).toBe("[project]\nname = 'pkg'\nversion = '1.4.1' # keep\n");
+  });
+
   it("returns null for an empty folder", async () => {
     expect(await readManifest(await tempDir())).toBeNull();
   });
